@@ -49,6 +49,10 @@ Make a git commit. The commit message must:
 1. Include key decisions made
 2. Include files changed
 3. Blockers or notes for next iteration
+4. Include a plain-English explanation of what changed, why, and which system
+   design concept it shows (e.g. "this is cache-aside"). I read this while
+   reviewing the diff, so write it for someone who must explain the code in
+   an interview.
 
 # THE ISSUE
 

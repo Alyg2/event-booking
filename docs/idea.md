@@ -35,10 +35,12 @@ with two bookings.
 - REST API under /v1 with consistent JSON errors and correct status codes.
 - Auth: passwords hashed with bcrypt; JWT access tokens + refresh tokens
   in HttpOnly cookies.
-- Authorization checked on the server (roles + ownership).
+- Authorization checked on the server (authentication + ownership; no roles
+  in v1: anyone logged in can both organize and attend).
 - Booking done in a database transaction that prevents overbooking.
 - Idempotency key on the booking endpoint.
-- Live seat count on the event page via WebSockets.
+- Live seat count on the event page via Server-Sent Events (SSE), fanned out
+  across API instances with Redis pub/sub.
 - Event list cached in Redis (cache-aside, invalidated when an event changes).
 - Rate limiting on login and booking; input validation on every endpoint.
 - /health endpoint that checks the database.

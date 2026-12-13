@@ -6,6 +6,14 @@ if [ -z "$1" ]; then
   exit 1
 fi
 
+# AFK work is reviewed before it reaches main (which deploys), so never run on main
+branch=$(git rev-parse --abbrev-ref HEAD)
+if [[ "$branch" != ralph/* ]]; then
+  echo "AFK runs only on a ralph/<date> branch (current: $branch)."
+  echo "Run: git switch -c ralph/$(date +%F)"
+  exit 1
+fi
+
 # jq filter to extract streaming text from assistant messages
 stream_text='select(.type == "assistant").message.content[]? | select(.type == "text").text // empty | gsub("\n"; "\r\n") | . + "\r\n\n"'
 
