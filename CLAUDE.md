@@ -13,7 +13,8 @@ task list (done issues move to issues/done/).
 - If I can't explain a line, it doesn't get merged until I understand it or
   it's rewritten more simply.
 - The concept core is built hands-on with me (HITL issues), never AFK:
-  migration runner, refresh-token rotation, booking gate + concurrency test,
+  migration runner, sign-up/login, refresh-token rotation, booking gate +
+  concurrency test, cancel booking, deploy pipeline,
   idempotency keys, rate limiter, SSE fan-out, cache. AFK (ralph/afk.sh) only
   does plumbing, only on a ralph/<date> branch; I review and merge to main,
   and only main deploys.
