@@ -1,0 +1,30 @@
+# Local development only. Production uses Neon (Postgres) and Upstash (Redis).
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: event_booking
+      POSTGRES_PASSWORD: event_booking
+      POSTGRES_DB: event_booking
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U event_booking"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:

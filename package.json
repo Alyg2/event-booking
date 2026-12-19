@@ -1,0 +1,14 @@
+{
+  "name": "event-booking",
+  "private": true,
+  "workspaces": [
+    "api"
+  ],
+  "scripts": {
+    "test": "npm run test --workspaces",
+    "typecheck": "npm run typecheck --workspaces"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
