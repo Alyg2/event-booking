@@ -90,6 +90,26 @@ describe("logger", () => {
     });
   });
 
+  it("keeps an error's code and the inner errors of an AggregateError", () => {
+    const { logger, entries } = captureLogger();
+    const refused = (address: string) =>
+      Object.assign(new Error(`connect ECONNREFUSED ${address}`), { code: "ECONNREFUSED" });
+    const err = Object.assign(new AggregateError([refused("::1:5432"), refused("127.0.0.1:5432")], ""), {
+      code: "ECONNREFUSED",
+    });
+
+    logger.warn("health check: database unavailable", { err });
+
+    expect(entries()[0]?.err).toMatchObject({
+      name: "AggregateError",
+      code: "ECONNREFUSED",
+      errors: [
+        { message: "connect ECONNREFUSED ::1:5432", code: "ECONNREFUSED" },
+        { message: "connect ECONNREFUSED 127.0.0.1:5432", code: "ECONNREFUSED" },
+      ],
+    });
+  });
+
   it("does not crash on circular objects", () => {
     const { logger, entries } = captureLogger();
     const node: Record<string, unknown> = { name: "a" };

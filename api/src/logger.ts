@@ -20,7 +20,12 @@ function isSensitive(key: string): boolean {
 // Returns a redacted copy; the caller's object is never modified.
 function redact(value: unknown, seen: WeakSet<object>): unknown {
   if (value instanceof Error) {
-    return { name: value.name, message: value.message, stack: value.stack };
+    const error: Fields = { name: value.name, message: value.message, stack: value.stack };
+    // Node and pg put the useful part in `code` (e.g. ECONNREFUSED, 23505).
+    if ("code" in value) error.code = value.code;
+    // e.g. connecting to "localhost" fails on both IPv6 and IPv4 at once.
+    if (value instanceof AggregateError) error.errors = value.errors.map((inner) => redact(inner, seen));
+    return error;
   }
   if (typeof value !== "object" || value === null) return value;
   if (seen.has(value)) return "[Circular]";
