@@ -122,3 +122,24 @@ export const cursorKeySchema = z.object({
 });
 
 export type CursorKey = z.infer<typeof cursorKeySchema>;
+
+// The query of GET /v1/events/:id/attendees: just paging.
+export const listAttendeesQuerySchema = z.object({
+  limit: limitSchema,
+  cursor: z.string().optional(),
+});
+
+export type ListAttendeesQuery = z.infer<typeof listAttendeesQuerySchema>;
+
+// What an attendee-list cursor holds: the (created_at, booking id) of the
+// last attendee on the page. bookedAt is Postgres's text for created_at
+// with all six microsecond digits, for the same reason as startsAt above:
+// two bookings in the same millisecond (easy under load) must not merge.
+export const attendeeCursorKeySchema = z.object({
+  bookedAt: z.iso
+    .datetime({ precision: 6 })
+    .refine((value) => !value.startsWith("0000"), "Year must be 1 or later"),
+  id: z.number().int().min(1).max(MAX_INT4),
+});
+
+export type AttendeeCursorKey = z.infer<typeof attendeeCursorKeySchema>;

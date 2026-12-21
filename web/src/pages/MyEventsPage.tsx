@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { appendAttendees, listAttendees, type Attendee } from "../attendees";
 import type { User } from "../auth";
 import {
   appendPage,
@@ -16,8 +17,8 @@ import { navigate } from "../router";
 type Props = { user: User | null; sessionChecked: boolean };
 
 // /my-events: the create form, then your events (newest date first, with
-// cancelled and past ones) and a Cancel button on each. The attendee list
-// comes in a later issue.
+// cancelled and past ones), a Cancel button and a "Show attendees" toggle
+// on each.
 export function MyEventsPage({ user, sessionChecked }: Props) {
   if (!sessionChecked) return <p className="muted">Loading…</p>;
   if (!user) {
@@ -136,6 +137,7 @@ function MyEventsList() {
                   </button>
                 )}
                 {cancelErrors[event.id] && <p role="alert">Could not cancel: {cancelErrors[event.id]}</p>}
+                <AttendeeList eventId={event.id} />
               </li>
             ))}
           </ul>
@@ -148,6 +150,84 @@ function MyEventsList() {
         </>
       )}
     </>
+  );
+}
+
+type AttendeesState =
+  | { kind: "hidden" }
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "loaded"; attendees: Attendee[]; nextCursor: string | null; loadingMore: boolean; moreError?: string };
+
+// Who has booked one of my events, oldest booking first. Loaded only when
+// opened (most of the time nobody needs it, and each list is a query), with
+// "Load more" for the next page. Hiding and showing again reloads page one,
+// so the list is never stale.
+function AttendeeList({ eventId }: { eventId: number }) {
+  const [state, setState] = useState<AttendeesState>({ kind: "hidden" });
+
+  async function show() {
+    setState({ kind: "loading" });
+    const result = await listAttendees(eventId, null);
+    setState(
+      result.ok
+        ? { kind: "loaded", attendees: result.data.data, nextCursor: result.data.nextCursor, loadingMore: false }
+        : { kind: "error", message: result.message },
+    );
+  }
+
+  async function loadMore() {
+    if (state.kind !== "loaded" || state.nextCursor === null || state.loadingMore) return;
+    setState({ ...state, loadingMore: true, moreError: undefined });
+    const result = await listAttendees(eventId, state.nextCursor);
+    setState((previous) => {
+      if (previous.kind !== "loaded") return previous;
+      if (!result.ok) return { ...previous, loadingMore: false, moreError: result.message };
+      return {
+        kind: "loaded",
+        attendees: appendAttendees(previous.attendees, result.data.data),
+        nextCursor: result.data.nextCursor,
+        loadingMore: false,
+      };
+    });
+  }
+
+  if (state.kind === "hidden") {
+    return (
+      <button type="button" onClick={() => void show()}>
+        Show attendees
+      </button>
+    );
+  }
+  return (
+    <div className="attendees">
+      <button type="button" onClick={() => setState({ kind: "hidden" })}>
+        Hide attendees
+      </button>
+      {state.kind === "loading" && <p className="muted">Loading attendees…</p>}
+      {state.kind === "error" && <p role="alert">Could not load attendees: {state.message}</p>}
+      {state.kind === "loaded" && (
+        <>
+          {state.attendees.length === 0 && <p className="muted">Nobody has booked yet.</p>}
+          <ul>
+            {state.attendees.map((attendee) => (
+              <li key={attendee.bookingId}>
+                {attendee.displayName} · <a href={`mailto:${attendee.email}`}>{attendee.email}</a> ·{" "}
+                <span className="muted">
+                  booked <time dateTime={attendee.bookedAt}>{formatEventTime(attendee.bookedAt)}</time>
+                </span>
+              </li>
+            ))}
+          </ul>
+          {state.moreError && <p role="alert">Could not load more: {state.moreError}</p>}
+          {state.nextCursor !== null && (
+            <button type="button" onClick={() => void loadMore()} disabled={state.loadingMore}>
+              {state.loadingMore ? "Loading…" : "Load more attendees"}
+            </button>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 

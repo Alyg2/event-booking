@@ -2,7 +2,14 @@ import express from "express";
 import { requireAuth, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
 import { parse } from "../validation.js";
-import { createEventSchema, editEventSchema, eventIdSchema, listEventsQuerySchema, listMyEventsQuerySchema } from "./schemas.js";
+import {
+  createEventSchema,
+  editEventSchema,
+  eventIdSchema,
+  listAttendeesQuerySchema,
+  listEventsQuerySchema,
+  listMyEventsQuerySchema,
+} from "./schemas.js";
 import { eventNotFound, type EventsService } from "./service.js";
 
 export function eventsRouter({
@@ -60,6 +67,14 @@ export function eventsRouter({
   router.patch("/events/:id", requireAuth(auth), async (req, res) => {
     const id = parse(eventIdSchema, req.params.id);
     res.json(await events.edit(id, userIdOf(req), parse(editSchema, req.body)));
+  });
+
+  // Owner only: who has booked, oldest booking first, one page at a time.
+  // 200 { data, nextCursor }; 400; 401; 403 (not the organizer); 404.
+  // The id is validated before the query.
+  router.get("/events/:id/attendees", requireAuth(auth), async (req, res) => {
+    const id = parse(eventIdSchema, req.params.id);
+    res.json(await events.listAttendees(id, userIdOf(req), parse(listAttendeesQuerySchema, req.query)));
   });
 
   return router;

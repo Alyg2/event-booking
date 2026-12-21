@@ -3,8 +3,11 @@ import { AppError } from "../errors.js";
 import { isCheckViolation } from "../pg-errors.js";
 import { buildPage, decodeCursor, type Page } from "../pagination.js";
 import {
+  attendeeCursorKeySchema,
   cursorKeySchema,
+  type AttendeeCursorKey,
   type CreateEventInput,
+  type ListAttendeesQuery,
   type CursorKey,
   type EditEventInput,
   type ListEventsQuery,
@@ -139,6 +142,67 @@ export function myEventsPageQuery(
   };
 }
 
+// One person on an event's attendee list, as only its organizer sees it.
+// Data minimization: just what an organizer needs to know who is coming and
+// to contact them. No user id, no booking status (the list is active
+// bookings only), nothing about the attendee's other bookings.
+export type Attendee = {
+  bookingId: number;
+  displayName: string;
+  email: string;
+  // When the booking was made, ISO 8601 UTC.
+  bookedAt: string;
+};
+
+type AttendeeRow = {
+  id: number;
+  display_name: string;
+  email: string;
+  created_at: Date;
+  // created_at as text with all six microsecond digits, cursor only.
+  created_at_key: string;
+};
+
+// An attendee-list cursor belongs to one event's list:
+// ["events/attendees", 12]. A cursor from event 11's list is INVALID_CURSOR.
+export function attendeesScope(eventId: number): string {
+  return JSON.stringify(["events/attendees", eventId]);
+}
+
+// One page of an event's attendees: ACTIVE bookings, oldest first, ties
+// broken by booking id (PRD: "(created_at ASC, booking id)"). Exported so a
+// test can EXPLAIN the exact SQL.
+//
+// Both columns sort the same way, so "after the cursor" is one row-value
+// comparison, as in the public list. The WHERE (event_id = $1) and the
+// ORDER BY (created_at, id) match the index bookings_event_created_at_id_idx
+// column for column: Postgres jumps to (event, cursor) in the index and
+// reads rows already in order, no sort, however deep the page. Cancelled
+// rows are skipped as they are read (a filter, not part of the index).
+export function attendeesPageQuery(
+  eventId: number,
+  after: AttendeeCursorKey | null,
+  limit: number,
+): { text: string; values: unknown[] } {
+  const values: unknown[] = [eventId];
+  let keyset = "";
+  if (after) {
+    values.push(after.bookedAt, after.id);
+    keyset = "AND (b.created_at, b.id) > ($2::timestamptz, $3)";
+  }
+  values.push(limit + 1);
+  return {
+    text: `SELECT b.id, u.display_name, u.email, b.created_at,
+                  to_char(b.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_key
+           FROM bookings b
+           JOIN users u ON u.id = b.user_id
+           WHERE b.event_id = $1 AND b.status = 'active' ${keyset}
+           ORDER BY b.created_at, b.id
+           LIMIT $${values.length}`,
+    values,
+  };
+}
+
 // The one 404 for events, shared with the routes so GET and cancel match.
 export const eventNotFound = () => new AppError(404, "EVENT_NOT_FOUND", "Event not found");
 
@@ -157,6 +221,9 @@ export type EventsService = {
   // Edit an event as userId: only the fields given change. Throws AppError
   // 404 / 403 / 409 EVENT_CANCELLED / EVENT_STARTED / SEATS_BELOW_BOOKED.
   edit(id: number, userId: number, input: EditEventInput): Promise<PublicEvent>;
+  // The event's attendees (active bookings), for its organizer only.
+  // Throws AppError 404 (no such event) / 403 (not the organizer).
+  listAttendees(eventId: number, userId: number, query: ListAttendeesQuery): Promise<Page<Attendee>>;
 };
 
 // One edit as one conditional UPDATE. The SQL text is fixed: every column
@@ -386,6 +453,41 @@ export function createEventsService({ db }: { db: pg.Pool }): EventsService {
         // changed between the two statements. Try once more.
       }
       throw new Error(`edit of event ${id} kept racing with other changes`);
+    },
+
+    async listAttendees(eventId, userId, query) {
+      // Authorization first, before decoding the cursor or reading a single
+      // attendee: existence (404), then ownership (403). 403 and not 404,
+      // because the event itself is public: saying "not yours" reveals
+      // nothing a stranger couldn't see on the event page. The organizer of
+      // an event never changes, so this check can't go stale before the
+      // page query below.
+      const { rows: events } = await db.query<{ organizer_id: number }>(
+        "SELECT organizer_id FROM events WHERE id = $1",
+        [eventId],
+      );
+      const event = events[0];
+      if (!event) throw eventNotFound();
+      if (event.organizer_id !== userId) {
+        throw new AppError(403, "FORBIDDEN", "Only the organizer can see who has booked this event");
+      }
+
+      const scope = attendeesScope(eventId);
+      const after = query.cursor === undefined ? null : decodeCursor(query.cursor, scope, attendeeCursorKeySchema);
+      const { text, values } = attendeesPageQuery(eventId, after, query.limit);
+      const { rows } = await db.query<AttendeeRow>(text, values);
+      return buildPage({
+        rows,
+        limit: query.limit,
+        scope,
+        toItem: (row): Attendee => ({
+          bookingId: row.id,
+          displayName: row.display_name,
+          email: row.email,
+          bookedAt: row.created_at.toISOString(),
+        }),
+        keyOf: (row): AttendeeCursorKey => ({ bookedAt: row.created_at_key, id: row.id }),
+      });
     },
   };
 }

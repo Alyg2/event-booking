@@ -2432,3 +2432,182 @@ substitute: read an entry, then answer its questions without looking.
     an error the client notices, not a silently different list.*
 14. Whose clock decides upcoming vs past? *The database's (`now()` in the
     query).*
+
+## 016 Attendee list
+
+### What was built
+
+- `api/src/events/schemas.ts`: `listAttendeesQuerySchema` (just `limit`
+  1 to 50, default 20, and an optional `cursor`) and
+  `attendeeCursorKeySchema`, what the cursor holds: `{ bookedAt, id }`,
+  where `bookedAt` is the booking's `created_at` as Postgres text with six
+  microsecond digits (`"2029-06-01T10:00:00.000002Z"`) and `id` is the
+  booking id. Checked strictly, because anyone can forge a cursor.
+- `api/src/events/service.ts`:
+  - `Attendee`, the shape of one item: `{ bookingId, displayName, email,
+    bookedAt }`. Nothing else (see "data minimization" below).
+  - `attendeesScope(eventId)`: the cursor scope, `["events/attendees", 12]`.
+    A cursor from event 11's list used on event 12 is `400 INVALID_CURSOR`.
+  - `attendeesPageQuery(eventId, after, limit)`: the SQL for one page:
+    `bookings JOIN users`, `WHERE b.event_id = $1 AND b.status = 'active'`,
+    then `(b.created_at, b.id) > ($2, $3)` after a cursor, `ORDER BY
+    b.created_at, b.id`, `LIMIT limit + 1`. It also selects
+    `to_char(b.created_at AT TIME ZONE 'UTC', ...)` as `created_at_key`,
+    the microsecond text for the cursor (the same pattern as
+    `starts_at_key`). Exported so a test can `EXPLAIN` it.
+  - `listAttendees(eventId, userId, query)`: first the authorization check
+    (`SELECT organizer_id FROM events WHERE id = $1`: no row is 404, someone
+    else's id is 403), and only then decode the cursor and run the page
+    query through the shared `buildPage`. So a stranger never learns
+    anything from the list, not even whether their cursor was valid.
+- `api/src/events/routes.ts`: `GET /v1/events/:id/attendees` behind
+  `requireAuth` (401 first), the id validated by the same `eventIdSchema`
+  as the other event routes.
+- No migration: the index `bookings_event_created_at_id_idx (event_id,
+  created_at, id)` was created for this list in 0004.
+- `api/src/events/attendees.test.ts` (12 tests, real Postgres): 401 with
+  no token or a bad one; 404 for an unknown event and 400 for `abc`; 403
+  for someone who booked the event but isn't its organizer (and their own
+  email isn't in the response); the exact item shape; active only, in
+  booking order, ties by booking id, another event's attendees never
+  appear; paging through everything exactly once at limits 1, 2 and 3
+  with `created_at` values that differ only in microseconds (written
+  straight into the table); paging stays stable when someone cancels and
+  someone else books between pages; default 20 and cap 50; cursors from
+  another event's list, from My events, or garbage are all `400
+  INVALID_CURSOR`; a cancelled event's attendees are still shown to its
+  organizer; the public `GET /v1/events/:id` and `GET /v1/events` never
+  contain an attendee's name or email; and an `EXPLAIN` check (below). An
+  `afterEach` checks the seat counter invariant.
+- `web/src/attendees.ts` (new): the `Attendee` type,
+  `listAttendees(eventId, cursor)` and `appendAttendees` (Load more that
+  never shows the same booking twice; keyed by `bookingId`). 4 unit tests.
+- `web/src/pages/MyEventsPage.tsx`: each event in "Your events" gets a
+  "Show attendees" button. Clicking it loads the first page (name, email as
+  a `mailto:` link, booked-at in your timezone), with "Load more
+  attendees" when there's a next page and "Hide attendees" to close it.
+  Showing again reloads page one, so it's never stale. Loading only on
+  click means /my-events doesn't fire one query per event on every visit.
+- `README.md`: the API table row.
+
+### Decision: cancelled events keep their attendee list
+
+Cancelling an event leaves its bookings active (010: a soft delete, the
+bookings are marked "Event cancelled" for the attendee). The organizer is
+exactly the person who may need to email those people ("sorry, we've
+cancelled, here's what happens next"), so the list stays available for
+cancelled and past events. Noted in docs/todo-for-aly.md to confirm.
+
+### Concepts, with examples
+
+- **Authorization = authentication + ownership, checked on the server.**
+  Authentication answers "who are you?" (the JWT, checked by
+  `requireAuth`: no token or a bad one is 401). Ownership answers "is this
+  yours?" (`events.organizer_id === userId`, checked in the service: not
+  yours is 403). Both happen on the server for every request. Hiding the
+  "Show attendees" button for other people's events would not be
+  security: anyone can send `GET /v1/events/12/attendees` with curl.
+  Example: Bob booked Ann's event 12. Bob's token is valid (authenticated),
+  but he isn't the organizer, so he gets 403 and no emails.
+- **403 vs 404: the decision rule.** Ask: "does the error itself reveal
+  something the caller couldn't already know?" Event 12 is public (anyone
+  can `GET /v1/events/12`), so "403, not your event" tells Bob nothing new;
+  it's the honest answer and helps clients show "you're not the
+  organizer". A booking is private: if `GET /v1/bookings/55` said 403 to
+  Bob, he'd learn booking 55 exists (and could probe who booked what), so
+  it says 404 for both "doesn't exist" and "not yours". Same rule, two
+  answers, because one resource's existence is public and the other's
+  isn't. The checks also run in a fixed order: existence (404), then
+  ownership (403), then the request details (bad cursor = 400), so the
+  answer never leaks more than the step before allows.
+- **Data minimization.** Return only the fields the screen needs. The
+  organizer needs to know who's coming and how to reach them: display
+  name, email, when they booked, plus the booking id as a stable key. Not
+  the user id (an internal number that could be used to correlate people
+  across events), not the booking status (the list is active-only by
+  definition), not anything about the attendee's other bookings. And the
+  email appears in exactly one place in the whole API: this owner-only
+  list. The public event endpoints show the organizer's display name only,
+  never an email, and never attendees; a test checks that.
+- **Composite index matching filter + order.** The query is `WHERE
+  event_id = 12 ORDER BY created_at, id`. The index is `(event_id,
+  created_at, id)`. In a B-tree, entries are sorted by the first column,
+  then the second, then the third. So all of event 12's entries sit next
+  to each other, already in `created_at, id` order. Postgres jumps to
+  "event 12, after the cursor" and reads the next 21 entries: no sort, no
+  scan of the event's other bookings, page 1 and page 100 cost the same.
+  If the index were `(created_at, event_id)` instead, event 12's rows
+  would be scattered through the whole index. Rule of thumb: equality
+  columns first, then the ORDER BY columns in the same order.
+  `status = 'active'` is not in the index, so cancelled rows are read and
+  skipped (a "Filter" in the plan); that's cheap because cancellations are
+  a small share.
+- **Proving it with EXPLAIN, honestly.** On an empty table the planner
+  can't tell the indexes apart and picked `bookings_one_active (event_id,
+  user_id)` and then sorted. That's a correct choice for zero rows, not a
+  bug. So the test builds a realistic shape inside a transaction that's
+  rolled back: one event with 2,000 bookings, `ANALYZE` for fresh
+  statistics, then `EXPLAIN` the exact page query. With real numbers the
+  planner chooses `bookings_event_created_at_id_idx` and the plan has no
+  Sort. Rolling back means no other test ever sees those rows or stats.
+- **Keyset pagination, recap.** The cursor holds the last row's sort key,
+  `{ bookedAt, id }`. The next page is `WHERE (created_at, id) > (that
+  key)`. Compared with `OFFSET 20`: if someone on page 1 cancels while
+  you're reading, OFFSET would shift everything up by one and you'd miss
+  an attendee; the keyset says "after this exact booking", so nothing is
+  skipped or repeated (there's a test for exactly that). The tiebreaker
+  (booking id) makes the order total, so two bookings at the same instant
+  still have a fixed order. And the timestamp travels as Postgres text
+  with microseconds, because bookings made in the same millisecond (easy
+  when two people click at once) would merge if we used a JS Date, and the
+  next page would skip one.
+
+### Interview lines
+
+- "Authorization is authentication plus ownership, both on the server:
+  requireAuth gives 401, the service compares the event's organizer_id
+  with the token's user id and gives 403."
+- "I return 403 here but 404 for someone else's booking. The rule: 403 is
+  fine when the resource's existence is already public, 404 when a 403
+  would leak that it exists."
+- "The attendee list is the only place an email leaves the API, and only
+  for the organizer. That's data minimization: name, email, booked-at,
+  booking id, nothing else."
+- "The composite index (event_id, created_at, id) matches the WHERE and
+  the ORDER BY column for column, so each page is an index range read with
+  no sort. I verified it with EXPLAIN against realistic data, not an empty
+  table."
+- "Cursors are scoped to one event's list, so a cursor from another event
+  is a 400, never a page of the wrong list."
+
+### Explain-back questions
+
+1. A logged-in attendee asks for the list. Status? *403 FORBIDDEN: they're
+   authenticated but not the organizer.*
+2. Why 403 and not 404 here? *The event is public; 403 reveals nothing new.*
+3. Why 404 for someone else's booking instead? *A 403 would confirm the
+   booking exists.*
+4. In which order are the checks done, and why? *Token (401), event exists
+   (404), ownership (403), then query/cursor (400). Each step reveals no
+   more than the one before allows.*
+5. Which fields come back, and why not the user id? *bookingId,
+   displayName, email, bookedAt. The user id isn't needed and could link
+   people across lists.*
+6. Are cancelled bookings shown? *No, active only.*
+7. Can the organizer see attendees of a cancelled event? *Yes: those
+   bookings are still active and the organizer may need to contact them.*
+8. Why does the index start with event_id? *It's the equality filter; all
+   of one event's entries are then next to each other, in created_at, id
+   order.*
+9. Why is the EXPLAIN test run on 2,000 rows with ANALYZE? *On an empty
+   table the planner legitimately picks another plan; realistic stats make
+   the check meaningful and stable. It's rolled back afterwards.*
+10. Someone cancels while you're on page 1. Does page 2 skip anyone?
+    *No: the cursor is "after booking X", not "skip 20 rows".*
+11. Why is bookedAt in the cursor text and not a JS Date? *JS Dates keep
+    milliseconds only; two bookings in the same millisecond would merge
+    and one could be skipped.*
+12. What happens with event 11's cursor on event 12's list? *400
+    INVALID_CURSOR: the scope is ["events/attendees", 11].*
+13. Why load attendees only on "Show attendees"? *Most visits don't need
+    them; loading every event's list up front would be one query per event.*

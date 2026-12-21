@@ -314,3 +314,23 @@ Nothing to set up. Decisions to confirm (say if you want any changed):
 To try it: book something, then
 `curl -s "localhost:3000/v1/me/bookings?when=upcoming" -H "Authorization: Bearer <token>"`,
 or log in and open /my-bookings.
+
+## 016 Attendee list
+
+Nothing to set up. Decisions to confirm (say if you want any changed):
+
+1. **Cancelled (and past) events keep their attendee list.** Cancelling an
+   event leaves bookings active, and the organizer may need to contact
+   those people, so `GET /v1/events/:id/attendees` still answers 200 for
+   them.
+2. **Item shape** is `{ bookingId, displayName, email, bookedAt }`: no user
+   id and no status (the list is active bookings only).
+3. **Checks run in this order:** 401 (token), 404 (event), 403 (not the
+   organizer), then 400 for a bad query or cursor. So a non-organizer with
+   a garbage cursor gets 403, not 400.
+4. **The UI loads attendees on click** ("Show attendees" per event), not
+   for every event when /my-events opens.
+
+To try it: create an event, book it as another user, then
+`curl -s localhost:3000/v1/events/<id>/attendees -H "Authorization: Bearer <organizer token>"`,
+or open /my-events and click "Show attendees".
