@@ -67,3 +67,25 @@ Decisions to confirm:
   first deploy with rate limiting.
 - I added an `image` CI job that builds the Dockerfile on every push, so a
   broken Dockerfile shows up before `main`. Costs about a minute of CI.
+
+## 005 Sign up and log in
+
+1. **Two-minute check in a browser** (UI is checked by hand, per the PRD).
+   Run `npm run migrate -w api` once (creates the `users` table in your
+   local database), then `npm run dev -w api` and `npm run dev -w web`, open
+   http://localhost:5173, click **Log in**, create an account, and check the
+   header says "Logged in as <your name>". Reload: you are logged out again
+   (expected until issue 006). Try logging in with a wrong password: "Email or
+   password is incorrect". Use the browser's back button between `/` and
+   `/login`. Then tick the `/login` box in `issues/done/005-sign-up-and-log-in.md`.
+
+Decisions to confirm:
+- Passwords: at least 8 characters, at most 72 **bytes** (rejected, not
+  truncated). Login also rejects a password over 72 bytes with 400, since it
+  can never be a real one.
+- Login doesn't check the email's format, only that it's non-empty: a
+  malformed email gets the same `INVALID_CREDENTIALS` as an unknown one.
+- Signup's 201 includes `Location: /v1/me` (CLAUDE.md asks for a Location
+  header on 201).
+- The 401 code for a missing, invalid or expired access token is
+  `UNAUTHENTICATED` ("Missing or invalid access token").

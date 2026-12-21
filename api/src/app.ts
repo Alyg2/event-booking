@@ -3,6 +3,8 @@ import express from "express";
 import helmet from "helmet";
 import type { Redis } from "ioredis";
 import type pg from "pg";
+import { authRouter } from "./auth/routes.js";
+import { createAuthService } from "./auth/service.js";
 import { AppError, errorHandler } from "./errors.js";
 import { healthRouter } from "./health.js";
 import type { Logger } from "./logger.js";
@@ -11,6 +13,12 @@ type AppDeps = {
   logger: Logger;
   db: pg.Pool;
   redis: Redis;
+  // Signs and verifies access tokens (JWT_SECRET).
+  jwtSecret: string;
+  // bcrypt cost factor. Default 10 (about 60 ms per hash); tests use 4.
+  bcryptCost?: number;
+  // The clock used for token expiry. Tests pass their own.
+  now?: () => Date;
   // Folder of the built web app. Set in production (single origin); in
   // development Vite serves the web app itself.
   webDistDir?: string;
@@ -27,6 +35,9 @@ export function createApp({
   logger,
   db,
   redis,
+  jwtSecret,
+  bcryptCost = 10,
+  now = () => new Date(),
   webDistDir,
   trustProxyHops = 0,
 }: AppDeps): express.Express {
@@ -36,8 +47,11 @@ export function createApp({
   app.use(helmet());
   app.use(express.json());
 
+  const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
+
   const v1 = express.Router();
   v1.use(healthRouter({ logger, db, redis }));
+  v1.use(authRouter(auth));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.
   v1.use(() => {
     throw new AppError(404, "NOT_FOUND", "Route not found");

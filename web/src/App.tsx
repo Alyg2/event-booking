@@ -1,23 +1,33 @@
-import { useEffect, useState } from "react";
-import { fetchHealth, type Health } from "./health";
+import { useState } from "react";
+import type { User } from "./auth";
+import { Link, usePath } from "./Link";
+import { HomePage } from "./pages/HomePage";
+import { LoginPage } from "./pages/LoginPage";
+import { NotFoundPage } from "./pages/NotFoundPage";
+import { matchRoute, navigate } from "./router";
 
 export function App() {
-  const [health, setHealth] = useState<Health | null>(null);
+  // Who is logged in. Held in memory only, like the access token: a page
+  // reload logs you out until refresh tokens arrive (issue 006).
+  const [user, setUser] = useState<User | null>(null);
+  const route = matchRoute(usePath());
 
-  useEffect(() => {
-    fetchHealth().then(setHealth);
-  }, []);
+  function handleLoggedIn(loggedIn: User) {
+    setUser(loggedIn);
+    navigate("/");
+  }
 
   return (
-    <main>
-      <h1>Event booking</h1>
-      {health === null && <p>Checking the API…</p>}
-      {health?.status === "ok" && (
-        <p>
-          API is up. Database: {health.db}. Redis: {health.redis}.
-        </p>
-      )}
-      {health?.status === "error" && <p role="alert">API problem: {health.message}</p>}
-    </main>
+    <>
+      <header className="site-header">
+        <Link to="/">Event booking</Link>
+        <nav>{user ? <span>Logged in as {user.displayName}</span> : <Link to="/login">Log in</Link>}</nav>
+      </header>
+      <main>
+        {route.name === "home" && <HomePage />}
+        {route.name === "login" && <LoginPage onLoggedIn={handleLoggedIn} />}
+        {route.name === "notFound" && <NotFoundPage />}
+      </main>
+    </>
   );
 }

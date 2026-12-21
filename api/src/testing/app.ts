@@ -1,0 +1,91 @@
+import bcrypt from "bcrypt";
+import { Redis } from "ioredis";
+import pg from "pg";
+import { afterAll, beforeEach } from "vitest";
+import { createApp } from "../app.js";
+import { toUser, USER_COLUMNS, type User, type UserRow } from "../auth/service.js";
+import { signAccessToken } from "../auth/tokens.js";
+import { createLogger } from "../logger.js";
+import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./config.js";
+import { resetData } from "./reset.js";
+
+// Only for tests. Long enough to pass the config check (32+ characters).
+export const TEST_JWT_SECRET = "test-only-jwt-secret-not-used-anywhere-else";
+// bcrypt's minimum cost: about 1 ms per hash instead of ~60 ms at cost 10.
+export const TEST_BCRYPT_COST = 4;
+export const TEST_PASSWORD = "correct horse battery";
+
+// The shared setup for integration tests: a real app on the test database and
+// Redis database 1, with a logger that captures lines instead of printing.
+// Call it once at the top of a test file. It registers beforeEach (empty every
+// table, flush Redis, clear the logs, reset the clock) and afterAll (close the
+// connections).
+export function useTestApp() {
+  const db = new pg.Pool({ connectionString: TEST_DATABASE_URL });
+  const redis = new Redis(TEST_REDIS_URL);
+  const logs: string[] = [];
+  const logger = createLogger({ write: (line) => logs.push(line) });
+
+  // The app's clock. Tests can move it with setNow to check expiry without
+  // waiting; it goes back to the real time before each test.
+  let fixedNow: Date | null = null;
+  const now = () => fixedNow ?? new Date();
+
+  const app = createApp({
+    logger,
+    db,
+    redis,
+    jwtSecret: TEST_JWT_SECRET,
+    bcryptCost: TEST_BCRYPT_COST,
+    now,
+  });
+
+  beforeEach(async () => {
+    logs.length = 0;
+    fixedNow = null;
+    await resetData(db, redis);
+  });
+
+  afterAll(async () => {
+    await db.end();
+    redis.disconnect();
+  });
+
+  // Hash TEST_PASSWORD once and reuse it, so creating many users is fast.
+  let defaultHash: Promise<string> | null = null;
+  let counter = 0;
+
+  // Insert a user straight into the database and sign a token for them,
+  // skipping the signup endpoint (and its bcrypt work and rate limits).
+  // Use it whenever a test needs "some logged-in user", e.g. 20 users for a
+  // concurrency test. Emails are unique per call unless you pass one.
+  async function createUser(
+    fields: { email?: string; displayName?: string; password?: string } = {},
+  ): Promise<{ user: User; accessToken: string; password: string }> {
+    counter += 1;
+    const password = fields.password ?? TEST_PASSWORD;
+    const hash =
+      fields.password === undefined
+        ? await (defaultHash ??= bcrypt.hash(TEST_PASSWORD, TEST_BCRYPT_COST))
+        : await bcrypt.hash(password, TEST_BCRYPT_COST);
+    const { rows } = await db.query<UserRow>(
+      `INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3) RETURNING ${USER_COLUMNS}`,
+      [fields.email ?? `user${counter}@example.com`, hash, fields.displayName ?? `User ${counter}`],
+    );
+    const row = rows[0];
+    if (!row) throw new Error("insert returned no row");
+    const accessToken = await signAccessToken(TEST_JWT_SECRET, row.id, now());
+    return { user: toUser(row), accessToken, password };
+  }
+
+  return {
+    app,
+    db,
+    redis,
+    logs,
+    createUser,
+    setNow(date: Date | null) {
+      fixedNow = date;
+    },
+  };
+}

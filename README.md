@@ -51,15 +51,22 @@ You need **Node.js 22+** and **Docker** (Docker Desktop on Windows/macOS).
    already match `docker-compose.yml`. `.env` is git-ignored: never commit it,
    and use a different secret in production.
 
-4. Start the API and the web app, each in its own terminal:
+4. Create the tables (run again whenever new migration files arrive):
+
+   ```
+   npm run migrate -w api
+   ```
+
+5. Start the API and the web app, each in its own terminal:
 
    ```
    npm run dev -w api
    npm run dev -w web
    ```
 
-5. Open http://localhost:5173. The page shows the API's health, e.g.
-   "API is up. Database: ok. Redis: ok."
+6. Open http://localhost:5173. The home page shows the API's health, e.g.
+   "API is up. Database: ok. Redis: ok." Click **Log in** to sign up or log
+   in; the header then shows your display name.
 
 In development the page is served by Vite on port 5173, and Vite forwards
 every `/v1/*` request to the API on port 3000, so the browser talks to one
@@ -170,9 +177,27 @@ compiled JavaScript.
 
 ## API so far
 
-| Method and path  | What it does                                                                                          |
-| ---------------- | ----------------------------------------------------------------------------------------------------- |
-| `GET /v1/health` | `200 { "db": "ok", "redis": "ok" \| "degraded" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down |
+| Method and path        | What it does                                                                                          |
+| ---------------------- | ----------------------------------------------------------------------------------------------------- |
+| `GET /v1/health`       | `200 { "db": "ok", "redis": "ok" \| "degraded" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down |
+| `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }`. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
+| `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }`. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
+| `GET /v1/me`           | Needs `Authorization: Bearer <accessToken>`. `200` user. `401 UNAUTHENTICATED` if the token is missing, invalid or expired |
+
+`user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
+8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
+8 characters to 72 bytes (bcrypt's limit); display names 1 to 50
+characters. Access tokens are HS256 JWTs that expire after 15 minutes; the
+web app keeps them in memory only, so for now a page reload logs you out
+(refresh tokens come next).
+
+Try it with curl while `npm run dev -w api` is running:
+
+```sh
+curl -s -X POST localhost:3000/v1/auth/signup -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"correct horse","displayName":"You"}'
+curl -s localhost:3000/v1/me -H "Authorization: Bearer <accessToken from above>"
+```
 
 Every error uses one format:
 

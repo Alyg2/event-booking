@@ -4,6 +4,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
 import { createLogger } from "./logger.js";
+import { TEST_JWT_SECRET } from "./testing/app.js";
 import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./testing/config.js";
 
 const logger = createLogger({ write: () => {} });
@@ -27,7 +28,7 @@ afterAll(async () => {
 
 describe("GET /v1/health", () => {
   it("returns 200 with db and redis ok when both are up", async () => {
-    const app = createApp({ logger, db, redis });
+    const app = createApp({ logger, db, redis, jwtSecret: TEST_JWT_SECRET });
 
     const res = await request(app).get("/v1/health");
 
@@ -36,7 +37,7 @@ describe("GET /v1/health", () => {
   });
 
   it("still returns 200 but reports redis as degraded when Redis is unavailable", async () => {
-    const app = createApp({ logger, db, redis: deadRedis });
+    const app = createApp({ logger, db, redis: deadRedis, jwtSecret: TEST_JWT_SECRET });
 
     const res = await request(app).get("/v1/health");
 
@@ -50,6 +51,7 @@ describe("GET /v1/health", () => {
       logger: createLogger({ write: (line) => lines.push(line) }),
       db: deadDb,
       redis,
+      jwtSecret: TEST_JWT_SECRET,
     });
 
     const res = await request(app).get("/v1/health");
@@ -62,7 +64,7 @@ describe("GET /v1/health", () => {
   });
 
   it("does not send any Redis command", async () => {
-    const app = createApp({ logger, db, redis });
+    const app = createApp({ logger, db, redis, jwtSecret: TEST_JWT_SECRET });
     const before = await redis.info("stats");
 
     await request(app).get("/v1/health");

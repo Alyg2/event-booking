@@ -37,6 +37,7 @@ const app = createApp({
   logger,
   db,
   redis,
+  jwtSecret: config.JWT_SECRET,
   webDistDir: config.WEB_DIST_DIR,
   trustProxyHops: config.TRUST_PROXY_HOPS,
 });

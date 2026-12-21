@@ -261,3 +261,232 @@ substitute: read an entry, then answer its questions without looking.
    pooler can move you to another server connection between statements.*
 9. Why is the first request after a quiet hour slow? *Free-tier cold start:
    Render stopped the container and has to start it again.*
+
+---
+
+## 005 Sign up and log in
+
+### What was built
+
+- `api/migrations/0001_create_users.sql`: the first real table. `id integer
+  GENERATED ALWAYS AS IDENTITY` (int4, so pg hands back a JS number),
+  `email`, `password_hash`, `display_name`, `created_at timestamptz DEFAULT
+  now()`. Three named constraints: `users_email_key UNIQUE (email)`,
+  `users_email_lowercase CHECK (email = lower(email))` (the app lowercases;
+  the database makes sure it never forgets), and
+  `users_display_name_length CHECK (char_length(display_name) BETWEEN 1 AND
+  50)`. The unique constraint is named so the code can recognise exactly
+  that violation.
+- `api/src/auth/schemas.ts`: zod schemas. Signup: email trimmed +
+  lowercased, then checked as an email (max 254); password 8 characters to
+  **72 bytes**; display name trimmed, 1–50. Login: email trimmed +
+  lowercased but *not* format-checked (any odd email just fails like an
+  unknown one), password 1 to 72 bytes.
+- `api/src/auth/tokens.ts`: `signAccessToken(secret, userId, now)` and
+  `verifyAccessToken(secret, token, now)` with `jose`. Header `{ alg: HS256,
+  typ: JWT }`, claims `sub` (user id as a string), `iat`, `exp = iat + 900`.
+  Verify passes `algorithms: ["HS256"]` and `currentDate: now`, and returns
+  the user id or `null` for anything wrong (bad signature, expired, other
+  algorithm, `alg: none`, garbage, a `sub` that isn't a positive integer).
+- `api/src/auth/service.ts`: the auth deep module (PRD #2).
+  `createAuthService({ db, jwtSecret, bcryptCost, now, hasher? })` returns
+  `signUp`, `logIn`, `verifyAccessToken`, `getUser`. It also exports the
+  `User` type, `USER_COLUMNS` (the only columns any user query selects, so
+  `password_hash` can't slip into a response) and `toUser(row)`.
+  - `signUp` hashes, then `INSERT … RETURNING`. It does not check "is the
+    email taken?" first; it lets the unique constraint decide and maps
+    `23505` on `users_email_key` to `409 EMAIL_TAKEN`.
+  - `logIn` selects by email, then always runs **one** `compare`: against
+    the user's hash, or against a dummy hash made at startup with the same
+    cost. Both failures throw the same `401 INVALID_CREDENTIALS`.
+  - `hasher` is bcrypt by default; tests pass a wrapper that records every
+    `compare` call, which is how we prove the dummy compare happens.
+- `api/src/auth/middleware.ts`: `requireAuth(auth)` reads `Authorization:
+  Bearer <token>`, verifies it, and sets `req.userId` (typed via a small
+  `declare global` on Express's `Request`, no `any`). Anything wrong is `401
+  UNAUTHENTICATED`. `userIdOf(req)` reads it in a handler and throws (a 500)
+  if a route forgot `requireAuth`, so a mistake fails loudly instead of
+  making a route public.
+- `api/src/auth/routes.ts`: `POST /v1/auth/signup` (201, `Location:
+  /v1/me`, `{ user, accessToken }`), `POST /v1/auth/login` (200),
+  `GET /v1/me` (401 too if the token is valid but the user no longer
+  exists, e.g. after the nightly reset).
+- `api/src/validation.ts`: `parse(schema, input)` returns the typed value
+  or throws `400 VALIDATION_FAILED` with a message like `"email: Invalid
+  email address; password: Must be at least 8 characters"`. It names
+  fields, never values. Called inside handlers (Express 5's `req.query` is
+  read-only, so middleware can't replace it with the parsed version).
+- `api/src/pg-errors.ts`: `isUniqueViolation(err, constraint)`: true only
+  for SQLSTATE `23505` *on that constraint*. Later issues add `23514`
+  (`SEATS_BELOW_BOOKED`) next to it.
+- `api/src/app.ts` / `index.ts`: `createApp` now takes `jwtSecret`
+  (required), `bcryptCost` (default 10) and `now` (default real clock),
+  builds the auth service and mounts the router. `index.ts` passes
+  `config.JWT_SECRET`. Existing tests now pass `TEST_JWT_SECRET`.
+- `api/src/testing/app.ts`: the shared integration-test helper.
+  `useTestApp()` builds a real app on the test database + Redis db 1 with a
+  capturing logger (`logs`), registers `beforeEach` (reset data, clear logs,
+  reset the clock) and `afterAll` (close connections), and returns
+  `{ app, db, redis, logs, createUser, setNow }`. `createUser()` inserts a
+  user directly (one cached cost-4 hash of `TEST_PASSWORD`) and signs a
+  token, so a test that needs 20 logged-in users doesn't do 20 signups.
+  `setNow(date)` moves the app's clock (e.g. 16 minutes ahead to expire a
+  token).
+- Tests: `tokens.test.ts` (expiry with the clock, `none`, HS512, tampered,
+  wrong secret), `schemas.test.ts` (72 bytes, emoji, trimming),
+  `service.test.ts` (dummy compare, cost in the hash, same error),
+  `routes.test.ts` (endpoints, 401 cases, logs contain no password/token),
+  `logs-on-failure.test.ts` (database down: the 500's log line has no
+  password), `validation.test.ts`, `pg-errors.test.ts`.
+- Web:
+  - `web/src/router.ts`: `matchPath("/events/:id", "/events/42")` →
+    `{ id: "42" }`; `matchRoute(path)` → `home` | `login` | `notFound`;
+    `isPlainLeftClick(event)`; `navigate(path)` (pushState + our own
+    `app:navigate` event); `onPathChange(listener)` (popstate + ours).
+  - `web/src/Link.tsx`: `<Link to>` renders a real `<a href>`, and on a plain
+    left click calls `preventDefault` + `navigate`. `usePath()` re-renders on
+    navigation and on back/forward.
+  - `web/src/api.ts`: `apiRequest(path, { method, body })` sends JSON, adds
+    `Authorization: Bearer` when a token is held, and returns `{ ok: true,
+    data }` or `{ ok: false, code, message }` (never throws). The token is a
+    module-level variable (`setAccessToken`, `getAccessToken`).
+  - `web/src/auth.ts`: `signUp` and `logIn` store the token and return the user.
+  - `web/src/pages/LoginPage.tsx` (log-in and sign-up forms, API message
+    shown on failure), `HomePage.tsx` (the old health line, as a
+    placeholder for the event list), `NotFoundPage.tsx`, `App.tsx` (header
+    with "Logged in as <name>" or a Log in link), `styles.css`.
+
+### Concepts, with examples
+
+- **Password hashing with bcrypt.** We never store the password, only
+  `bcrypt(password)`, e.g. `$2b$10$N9qo8uLOickgx2ZMRZoMye…`. That string
+  holds the algorithm (`2b`), the **cost** (`10`), a random 16-byte **salt**
+  and the hash. The salt means two users with the password "hunter22" get
+  different hashes, so an attacker with the table can't use a precomputed
+  table or crack both at once. The cost means 2^10 rounds; each +1 doubles
+  the time (cost 10 ≈ 60 ms, cost 4 ≈ 1 ms, which is why tests use 4). Slow on
+  purpose: one login can wait 60 ms, an attacker trying a billion guesses
+  can't.
+- **bcrypt's 72-byte limit.** bcrypt ignores everything after byte 72. If we
+  allowed 100-byte passwords, "<72 bytes>A" and "<72 bytes>B" would be the
+  same password. So signup rejects more than 72 **bytes** (not characters:
+  "😀" is 4 bytes, so 24 emoji are 96 bytes and are rejected).
+- **Timing attacks and the dummy hash.** If an unknown email returned at
+  once (no bcrypt) and a wrong password took 60 ms, an attacker could time
+  responses and learn which emails have accounts. So for an unknown email
+  we still run `bcrypt.compare(password, dummyHash)`, where `dummyHash` is a
+  real hash with the same cost. Both paths do one DB query and one compare.
+  The test checks exactly that: one compare call, against a `$2b$04$…` hash.
+- **User enumeration.** Learning "this email has an account" from the app.
+  Login avoids it with one message for both cases ("Email or password is
+  incorrect") and the dummy hash. Signup's `409 EMAIL_TAKEN` *does* reveal
+  it: an accepted limitation in the PRD (a user must be told to log in
+  instead); sign-up rate limiting (issue 007) slows anyone scanning with it.
+- **JWT structure.** Three base64url parts joined by dots:
+  `header.payload.signature`. Ours decodes to header `{"alg":"HS256",
+  "typ":"JWT"}` and payload `{"sub":"42","iat":1797847200,"exp":1797848100}`.
+  The signature is HMAC-SHA256 of the first two parts with `JWT_SECRET`.
+  Anyone can *read* a JWT (it is encoded, not encrypted), so we put nothing
+  secret in it, only the user id. Nobody without the secret can *change* it:
+  edit `sub` to `"1"` and the signature no longer matches (tested).
+- **Why the algorithm is pinned.** The header says which algorithm to use,
+  and the header comes from the attacker. Classic attacks: send
+  `"alg":"none"` with no signature and hope the library accepts it, or (with
+  public-key setups) switch RS256 to HS256 so the public key is used as an
+  HMAC secret ("algorithm confusion"). `algorithms: ["HS256"]` means: we
+  decide the algorithm, not the token. Tests send an unsigned `none` token
+  and an HS512 token; both are rejected.
+- **Short-lived stateless access tokens vs. server-side sessions.** A
+  session is a random id; the server looks it up in a table on every
+  request and can delete it to log you out. A JWT is checked with maths
+  only (no database), which is fast and works on any instance, but it can't
+  be revoked: it is valid until `exp`. So we keep it short (15 minutes) and
+  pair it with a revocable refresh token stored in the database (issue
+  006). Example: a stolen access token works for at most 15 minutes.
+- **Injectable clock.** Expiry depends on "now". Rather than sleeping 15
+  minutes in a test, the service takes `now()`, passed to jose as
+  `currentDate`. The test signs at 10:00 and verifies at 10:14:59 (valid)
+  and 10:15:01 (expired).
+- **Why the token is kept in memory.** `localStorage` is readable by any
+  JavaScript on the page and lasts forever. One XSS bug (say, an event
+  description rendered as HTML) and a script can send every visitor's token
+  to an attacker. A module variable can still be used by injected script
+  while the page is open, but can't be read after the tab closes and isn't
+  sitting on disk. The refresh token will be an `HttpOnly` cookie, which
+  JavaScript can't read at all. Cost: reloading the page logs you out until
+  issue 006 restores the session from that cookie.
+- **Authentication vs. authorization.** Authentication = who are you
+  (`requireAuth` checks the token and sets `req.userId`). Authorization =
+  may *you* do *this* (e.g. "is this event yours?"), checked in each handler
+  in later issues. There are no roles; authorization is ownership.
+- **401 vs. 403.** 401 "Unauthorized" really means *unauthenticated*: no
+  token, a bad one or an expired one; the fix is to log in (again). 403
+  means "I know who you are, and you may not", e.g. editing someone else's
+  event. Exception (from CLAUDE.md): return 404 instead of 403 when a 403
+  would reveal that the thing exists, like someone else's booking.
+- **Let the constraint decide (no check-then-insert).** "SELECT the email;
+  if none, INSERT" has a race: two signups with the same email both see
+  none and both insert. The `UNIQUE` constraint can't be raced; we catch
+  its error (`23505` on `users_email_key`) and turn it into 409. The same
+  idea returns in bookings (`ALREADY_BOOKED`).
+- **Client-side routing with pushState.** `history.pushState(null, "",
+  "/login")` changes the URL bar without loading a page, but tells nobody,
+  so `navigate` also fires an `app:navigate` event that `usePath()` listens
+  to. The back button fires `popstate`, handled by the same listener. Links
+  are real `<a href="/login">`, so Ctrl-click opens a new tab and the link
+  works even if JavaScript fails; only a plain left click is intercepted. A
+  refresh on `/login` asks the server, and the SPA fallback (issue 002)
+  returns `index.html`, which then matches `/login` itself.
+
+### Interview lines
+
+- "Passwords are bcrypt-hashed with a per-password salt and cost 10; I
+  reject passwords over 72 bytes because bcrypt silently truncates there."
+- "Login gives one generic error, and for an unknown email I still run
+  bcrypt against a dummy hash of the same cost, so neither the message nor
+  the timing tells you whether the account exists."
+- "Access tokens are 15-minute HS256 JWTs with only the user id in them.
+  The verifier pins HS256, so `alg: none` or algorithm-confusion tokens are
+  rejected."
+- "Expiry is tested with an injected clock instead of sleeping."
+- "The access token lives in a JavaScript variable, never localStorage, to
+  limit what an XSS bug can steal; the refresh token will be an HttpOnly
+  cookie."
+- "Duplicate emails are caught by the unique constraint, not a pre-check, so
+  two simultaneous signups can't both succeed."
+- "Authentication is middleware; authorization is ownership checked in each
+  handler. 401 means log in, 403 means you're not allowed."
+
+### Explain-back questions
+
+1. What's inside a bcrypt hash string? *Algorithm version, cost factor,
+   salt and the hash itself, so compare needs nothing else.*
+2. Why does a salt matter? *Same password, different hashes: no
+   precomputed tables, and each password has to be cracked separately.*
+3. Why reject passwords over 72 bytes instead of allowing them? *bcrypt
+   ignores bytes after 72, so two different long passwords would both work.*
+4. Why compare against a dummy hash for an unknown email? *So an unknown
+   email takes as long as a wrong password; otherwise response time reveals
+   which emails exist.*
+5. Why must the dummy hash have the same cost as real ones? *A cheaper hash
+   would be faster to compare, and the timing difference would come back.*
+6. Can a user read their own JWT? Change it? *Read: yes, it's only base64url.
+   Change: no, the signature would no longer match without the secret.*
+7. What does `algorithms: ["HS256"]` protect against? *Tokens that choose
+   their own algorithm, e.g. `alg: none` (no signature) or algorithm
+   confusion.*
+8. Why are access tokens only 15 minutes? *They can't be revoked (no server
+   state), so a short life limits the damage of a stolen one.*
+9. Why not keep the token in localStorage? *Any script on the page, including
+   one injected through XSS, can read it, and it persists.*
+10. A request has a valid token but the user was deleted. What does `/v1/me`
+    return? *401: the token no longer identifies anyone.*
+11. 401 or 403 for editing someone else's event? *403: you are logged in
+    (authenticated) but not allowed (not the owner).*
+12. Why not `SELECT` first to check if an email is taken? *Two requests can
+    both pass the check and both insert; the unique constraint can't be raced.*
+13. Why does `<Link>` render a real `<a href>`? *New tab, copy link and
+    middle-click keep working; we only intercept a plain left click.*
+14. What makes the back button work without a router library? *pushState
+    adds history entries; the browser fires `popstate` on back, and we
+    re-render from `window.location.pathname`.*
