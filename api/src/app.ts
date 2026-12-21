@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import express from "express";
 import helmet from "helmet";
 import type { Redis } from "ioredis";
@@ -10,11 +11,14 @@ type AppDeps = {
   logger: Logger;
   db: pg.Pool;
   redis: Redis;
+  // Folder of the built web app. Set in production (single origin); in
+  // development Vite serves the web app itself.
+  webDistDir?: string;
 };
 
 // Builds the app without starting a server, so tests can call it with Supertest
 // and pass in their own dependencies.
-export function createApp({ logger, db, redis }: AppDeps): express.Express {
+export function createApp({ logger, db, redis, webDistDir }: AppDeps): express.Express {
   const app = express();
 
   app.use(helmet());
@@ -27,6 +31,21 @@ export function createApp({ logger, db, redis }: AppDeps): express.Express {
     throw new AppError(404, "NOT_FOUND", "Route not found");
   });
   app.use("/v1", v1);
+
+  if (webDistDir) {
+    app.use(express.static(webDistDir));
+
+    // SPA fallback: the browser asks the server for app URLs like /events/42
+    // on refresh or a shared link. Answer with index.html and let the web app
+    // pick the screen. Paths that look like files (last segment has a dot)
+    // are skipped, so a missing asset is a real 404, not HTML posing as JS.
+    const indexHtml = resolve(webDistDir, "index.html");
+    app.use((req, res, next) => {
+      const lastSegment = req.path.split("/").pop() ?? "";
+      if (req.method !== "GET" || lastSegment.includes(".")) return next();
+      res.sendFile(indexHtml);
+    });
+  }
 
   app.use(errorHandler(logger));
   return app;
