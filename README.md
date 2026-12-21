@@ -67,6 +67,32 @@ origin, as in production.
 If the API refuses to start, it prints which environment variables are missing
 or invalid (never their values).
 
+## Migrations
+
+The database schema lives in numbered `.sql` files in `api/migrations/`,
+applied by a small hand-written runner (`api/src/migrate.ts`):
+
+```
+npm run migrate -w api   # applies pending files to DATABASE_URL from .env
+```
+
+- Files run in name order (`0001_...`, `0002_...`), each in its own
+  transaction together with its row in `schema_migrations`, so a file is
+  either fully applied and recorded or not applied at all. The first failing
+  file stops the run with an error naming it.
+- The whole run holds a Postgres advisory lock on one connection, so two
+  runners started at once (two deploys, or CI and a developer) can't apply
+  the same file twice.
+- Forward-only: there are no "down" files. Never edit a file that has been
+  applied anywhere; fix mistakes with a new file.
+- **Every migration must work with the code that is already running.**
+  Migrations run before the new code goes live, and a failed deploy leaves the
+  old code on the new schema. So renames and drops take two releases
+  (expand/contract): first add the new column and ship code that uses it;
+  only in a later release drop the old one. A failed deploy is then "stale",
+  never "broken". (A migration that takes a heavy table lock can still block
+  queries while it runs.)
+
 ## Tests and type checks
 
 Postgres and Redis must be running (`docker compose up -d --wait`).
@@ -77,9 +103,11 @@ npm run typecheck   # TypeScript, both workspaces
 ```
 
 Tests never touch your development data. They use a separate Postgres
-database, `event_booking_test`, and Redis database 1. The test database is
-created automatically on the first run, and the test run refuses any target
-whose database name doesn't end in `_test`. Test files run one at a time
+database, `event_booking_test`, and Redis database 1. Each test run drops and
+recreates the test database and builds its schema with the real migration
+runner, and the test run refuses any target whose database name doesn't end
+in `_test`. Every integration test starts by emptying all data tables and
+Redis database 1. Test files run one at a time
 because they share that database. To point tests elsewhere, set
 `TEST_DATABASE_URL` and `TEST_REDIS_URL`.
 

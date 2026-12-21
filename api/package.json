@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch --env-file=../.env src/index.ts",
+    "migrate": "node --env-file-if-exists=../.env --import tsx src/cli/migrate.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

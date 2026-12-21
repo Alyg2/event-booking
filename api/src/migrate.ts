@@ -1,10 +1,15 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 
 // Any fixed number works: every runner asks Postgres for the lock with this
 // same id, so only one of them can hold it at a time.
 const MIGRATION_LOCK_ID = 727_001;
+
+// api/migrations, found relative to this file so it works from src/ (tsx)
+// and from dist/ (compiled) alike.
+export const MIGRATIONS_DIR = fileURLToPath(new URL("../migrations", import.meta.url));
 
 // Apply every .sql file in `folder` that isn't recorded in schema_migrations
 // yet, in name order. Returns the names of the files it applied.
