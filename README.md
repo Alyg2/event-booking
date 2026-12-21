@@ -1,12 +1,29 @@
 # Event booking
 
-A web app where anyone can create an event with a limited number of seats and
-other people can book them, built to be production quality: no overbooking
-under concurrent requests, safe retries, live seat counts.
+A web app where anyone can publish an event with a limited number of seats
+and other people can book them. The forms are simple on purpose; the point is
+what happens underneath. It shows that:
+
+- **Overbooking is impossible**, even when many people book the last seat at
+  the same moment (one conditional `UPDATE` in a transaction, proven by a
+  concurrency test: 25 users race for 5 seats, exactly 5 win).
+- **Retries are safe**: a booking that times out and is retried with the same
+  `Idempotency-Key` returns the original booking instead of a second one.
+- **Seat counts are live** (Server-Sent Events fanned out through Redis
+  pub/sub), the event list is cached (cache-aside), and login, sign-up and
+  booking are rate-limited, with Redis only ever an optional helper.
+- It is tested against real Postgres and Redis, and deployed by CI only
+  after the migrations succeed.
+
+**Live demo:** `https://<app>.onrender.com` (link filled in after the first
+deploy). Free tier: the first request after 15 idle minutes can take about a
+minute while the server wakes up.
 
 - What and why: [docs/idea.md](docs/idea.md)
 - Scope (source of truth): [docs/prd.md](docs/prd.md)
-- Design decisions and trade-offs: [docs/design.md](docs/design.md)
+- Design decisions, trade-offs and what I'd change at 100x users:
+  [docs/design.md](docs/design.md)
+- How each part was built, concept by concept: [docs/build-log.md](docs/build-log.md)
 
 ## Try the demo
 
@@ -19,20 +36,98 @@ This login is public on purpose (it's not a secret): anyone can use the
 account, so expect other people's bookings on it. The demo data resets every
 night at 03:00 UTC (see [Demo data](#demo-data-seed-and-nightly-reset)).
 
+## Screenshots
+
+| Event list (`/`) | Event page (`/events/:id`) |
+| --- | --- |
+| ![Event list](docs/screenshots/event-list.png) | ![Event page with live seat count](docs/screenshots/event-page.png) |
+| **Log in / sign up (`/login`)** | **My bookings (`/my-bookings`)** |
+| ![Log in and sign up](docs/screenshots/login.png) | ![My bookings, Upcoming and Past tabs](docs/screenshots/my-bookings.png) |
+| **My events (`/my-events`)** | |
+| ![My events with create form and attendee list](docs/screenshots/my-events.png) | |
+
+(The images are captured from the running app and added by hand; until then
+these links show as broken images.)
+
+## Architecture
+
+```mermaid
+flowchart LR
+  B["Browser<br/>React app (Vite build)"]
+
+  subgraph Render["Render: one Docker container"]
+    E["Express (Node.js)<br/>serves the web app + /v1 API<br/>(single origin, no CORS)"]
+  end
+
+  P[("Postgres (Neon)<br/>source of truth:<br/>users, events, bookings,<br/>idempotency keys, refresh tokens")]
+  R[("Redis (Upstash)<br/>list cache · rate-limit counters<br/>pub/sub channel event-updates")]
+
+  B -- "HTTPS: pages and /v1 JSON" --> E
+  E -- "SSE: GET /v1/events/:id/stream<br/>(live seat count)" --> B
+  E -- "parameterised SQL,<br/>booking transaction" --> P
+  E -- "GET/SET cache, INCR counters,<br/>PUBLISH after commit" --> R
+  R -- "SUBSCRIBE: fan-out to<br/>every API instance" --> E
+
+  subgraph GHA["GitHub Actions"]
+    C["every push: typecheck + tests<br/>(Postgres + Redis containers)<br/>+ docker build"]
+    M["main only: migrate Neon"]
+    D["Render deploy hook,<br/>poll until live"]
+    N["nightly 03:00 UTC:<br/>migrate + reset demo data"]
+    C --> M --> D
+  end
+
+  M --> P
+  D --> Render
+  N --> P
+```
+
+- **One origin.** In production Express serves the built React app and the
+  `/v1` API from the same HTTPS address, so there is no CORS and the refresh
+  cookie can be `SameSite=Strict`. Locally, Vite serves the page and forwards
+  `/v1` to the API, which gives the same effect.
+- **Postgres is the only source of truth.** Every rule that must never break
+  (seat limits, one active booking per person, idempotency keys) is enforced
+  in a Postgres transaction or constraint.
+- **Redis is optional.** It holds the list cache, the rate-limit counters and
+  the pub/sub channel for live updates. If it's down, the site keeps working:
+  the list comes from Postgres, rate limits are skipped (fail open, with a
+  warning), live messages are lost (pages refetch on reconnect) and
+  `/v1/health` says `"redis": "degraded"` but still returns 200.
+- **Stateless API servers.** No session or counter lives in a server's
+  memory (only its open SSE connections), so more instances can run behind a
+  load balancer: they share Postgres and Redis, and pub/sub delivers each
+  live update to all of them.
+- **Deploys go through CI only.** Migrations run against Neon first; if one
+  fails, nothing is deployed. Render's auto-deploy is off.
+
 ## Stack
 
-TypeScript (strict) everywhere. API: Node.js + Express. Web: React + Vite.
-PostgreSQL for data, Redis for caching, rate limiting and pub/sub.
-Tests: Vitest + Supertest, against real Postgres and Redis.
+TypeScript (strict) everywhere. API: Node.js + Express 5, raw `pg`
+(parameterised SQL, no ORM), `ioredis`, `zod`, `bcrypt`, `jose`, `helmet`.
+Web: React + Vite, no router library. PostgreSQL 17 for data, Redis 7 for
+caching, rate limiting and pub/sub. Tests: Vitest + Supertest, against real
+Postgres and Redis. The migration runner, rate limiter, cache, SSE fan-out,
+cookie parsing and client-side routing are small hand-written modules
+instead of libraries, so every part can be explained.
 
 ## Project layout
 
 ```
-api/     Express API (npm workspace)
-web/     React app (npm workspace)
-docs/    idea, PRD and design doc
-issues/  task list, one file per issue (done ones in issues/done/)
-scripts/ CI helper scripts (deploy polling)
+api/                 Express API (npm workspace)
+  migrations/        numbered .sql files (the schema)
+  src/auth/          sign-up, login, refresh-token rotation, auth middleware
+  src/events/        events service, routes and schemas
+  src/bookings/      booking gate, idempotency keys, cancel, My bookings
+  src/*.ts           migrate, rate-limit, list-cache, live (SSE), pagination,
+                     config, logger, errors, health, seed
+  src/testing/       test helpers (test app, throwaway databases, SSE client)
+web/                 React app (npm workspace)
+  src/pages/         the five screens (+ not found)
+  src/*.ts           API client, router, live updates and other logic
+docs/                idea, PRD, design doc, build log
+issues/              task list, one file per issue (done ones in issues/done/)
+scripts/             CI helper scripts (deploy polling)
+.github/workflows/   ci.yml (test, build, deploy), nightly-reset.yml
 ```
 
 ## Run it locally
@@ -89,6 +184,29 @@ origin, as in production.
 
 If the API refuses to start, it prints which environment variables are missing
 or invalid (never their values).
+
+## Tests and type checks
+
+Postgres and Redis must be running (`docker compose up -d --wait`).
+
+```
+npm run test        # all tests, both workspaces
+npm run typecheck   # TypeScript, both workspaces
+```
+
+Tests never touch your development data. They use a separate Postgres
+database, `event_booking_test`, and Redis database 1. Each test run drops and
+recreates the test database and builds its schema with the real migration
+runner, and the test run refuses any target whose database name doesn't end
+in `_test`. Every integration test starts by emptying all data tables and
+Redis database 1. Test files run one at a time
+because they share that database. To point tests elsewhere, set
+`TEST_DATABASE_URL` and `TEST_REDIS_URL`.
+
+GitHub Actions runs `npm run typecheck` and `npm run test` on every push, with
+Postgres 17 and Redis 7 service containers (`.github/workflows/ci.yml`).
+
+<!-- Issue 022 adds its section here: "Load-balanced setup (nginx + two API instances)". -->
 
 ## Migrations
 
@@ -149,27 +267,6 @@ and GitHub may start them a few minutes late. The Redis list cache isn't
 touched: for up to 30 s after a reset the home page may still list
 yesterday's events (opening one gives "not found").
 
-## Tests and type checks
-
-Postgres and Redis must be running (`docker compose up -d --wait`).
-
-```
-npm run test        # all tests, both workspaces
-npm run typecheck   # TypeScript, both workspaces
-```
-
-Tests never touch your development data. They use a separate Postgres
-database, `event_booking_test`, and Redis database 1. Each test run drops and
-recreates the test database and builds its schema with the real migration
-runner, and the test run refuses any target whose database name doesn't end
-in `_test`. Every integration test starts by emptying all data tables and
-Redis database 1. Test files run one at a time
-because they share that database. To point tests elsewhere, set
-`TEST_DATABASE_URL` and `TEST_REDIS_URL`.
-
-GitHub Actions runs `npm run typecheck` and `npm run test` on every push, with
-Postgres 17 and Redis 7 service containers (`.github/workflows/ci.yml`).
-
 ## Production and deploy
 
 Production is one Docker container on Render's free tier, with Neon
@@ -223,12 +320,27 @@ name for your machine; on Linux add `--add-host=host.docker.internal:host-gatewa
 unprivileged `node` user and contains only production dependencies and
 compiled JavaScript.
 
-## API so far
+## API reference
+
+Everything is under `/v1`, JSON in and out. Protected routes need
+`Authorization: Bearer <accessToken>`. Every error uses one format:
+
+```json
+{ "error": { "code": "SNAKE_CASE_CODE", "message": "Human readable" } }
+```
+
+A body, query or path parameter that fails its schema is
+`400 VALIDATION_FAILED`; a body that isn't valid JSON is `400 INVALID_JSON`;
+an unexpected failure is `500 INTERNAL_ERROR` (details only in the server
+log). The rate-limited endpoints (sign-up, login, refresh, booking,
+creating an event) can also answer `429 RATE_LIMITED` with `Retry-After`
+(see [Rate limits](#rate-limits)). Every list endpoint uses cursor
+pagination (see [Lists and pagination](#lists-and-pagination)).
 
 | Method and path        | What it does                                                                                          |
 | ---------------------- | ----------------------------------------------------------------------------------------------------- |
 | `GET /v1/health`       | `200 { "db": "ok", "redis": "ok" \| "degraded" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down |
-| `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
+| `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }` + refresh cookie + `Location: /v1/me`. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
 | `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
 | `POST /v1/auth/refresh` | Needs the refresh cookie. `200 { accessToken }` + a rotated cookie. `401 UNAUTHENTICATED` (and the cookie is cleared) if it is missing, unknown, expired or reused |
 | `POST /v1/auth/logout` | Revokes the refresh cookie's token and clears the cookie. Always `204` |
@@ -288,6 +400,12 @@ curl -s -X POST localhost:3000/v1/bookings/1/cancel -H "Authorization: Bearer <a
 curl -s "localhost:3000/v1/me/bookings?when=past" -H "Authorization: Bearer <accessToken>"
 curl -s -X POST localhost:3000/v1/events/1/cancel -H "Authorization: Bearer <accessToken>"
 ```
+
+
+## How it works
+
+The ideas behind the main parts, with commands to see them. The trade-offs
+are in [docs/design.md](docs/design.md).
 
 ### The booking gate (why overbooking is impossible)
 
@@ -370,12 +488,6 @@ curl -s 'localhost:3000/v1/events?limit=2&cursor=eyJzY29wZSI6...'
   range replaces the upcoming default (so it can include past events).
   `from` must be before `to`. Cancelled events are included, with
   `status: "cancelled"`.
-
-Every error uses one format:
-
-```json
-{ "error": { "code": "SNAKE_CASE_CODE", "message": "Human readable" } }
-```
 
 ### Sessions (refresh tokens)
 
@@ -487,3 +599,17 @@ instance shares the same counters.
 curl -si -X POST localhost:3000/v1/auth/login -H 'Content-Type: application/json' \
   -d '{"email":"nobody@example.com","password":"wrong password"}' | head -1
 ```
+
+## Docs
+
+- [docs/idea.md](docs/idea.md): what the app is for and why it was built.
+- [docs/prd.md](docs/prd.md): scope, user stories, API contract and schema
+  (the source of truth; edits made during the build are marked "changed
+  during build").
+- [docs/design.md](docs/design.md): every main module with its trade-offs,
+  known limitations, what I'd change at 100x users, and the decisions that
+  changed during the build.
+- [docs/build-log.md](docs/build-log.md): one entry per issue: what was
+  built file by file, the concepts with examples, interview lines and
+  explain-back questions.
+- [issues/done/](issues/done/): the task list, one file per issue.

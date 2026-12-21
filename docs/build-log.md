@@ -3322,3 +3322,120 @@ also carries `title`, `location` and `startsAt`:
 12. What can be stale right after a reset? *The Redis list cache, for up to
     its 30 s TTL; we accepted it rather than add a Redis secret to the
     workflow.*
+
+---
+
+## 021 README and design doc
+
+### What was built (docs only, no code)
+
+- `README.md`: reorganised for a reviewer who has five minutes. Top: what
+  the app proves in four bullets, the live link (a placeholder until the
+  first deploy), the demo login, a screenshots table (images still to be
+  captured), and a **Mermaid** architecture diagram, which GitHub renders
+  from a fenced ` ```mermaid ` block: browser → one Express origin (web +
+  `/v1`) → Postgres and Redis, the SSE stream back to the browser, Redis
+  pub/sub back to every instance, and GitHub Actions → Neon migrations →
+  Render deploy, plus the nightly reset. Then setup, tests, migrations, demo
+  data, deploy, the **API reference** (all 18 routes, checked against the
+  routers; the error format, `INVALID_JSON`, `INTERNAL_ERROR` and the 429
+  note now sit at the top of it) and "How it works" (booking gate,
+  idempotency, pagination, sessions, SSE, cache, rate limits). A comment
+  marks where issue 022's nginx section goes.
+- `docs/design.md`: rewritten around the PRD's ten deep modules, each with
+  how it works and why this option over the alternatives (e.g. conditional
+  `UPDATE` vs `SELECT FOR UPDATE` vs `SERIALIZABLE`; keyset vs offset;
+  fixed window vs token bucket; SSE vs WebSockets). New sections: testing
+  strategy, a longer known-limitations list, "What I'd change at 100x users"
+  and a table "Decisions that changed during the build".
+- `docs/prd.md`: every place the build differs from or fills in the PRD is
+  marked **(changed during build: ...)**, including the API table (new
+  `GET /events/:id/bookings/mine` row, SSE message fields, no booking body,
+  error codes). Scope is unchanged.
+- `docs/todo-for-aly.md`: a "Start here" priority list at the top and a 021
+  section (screenshot steps, live link, review).
+
+### How to explain the system in 2 minutes
+
+> "It's an event booking app: people publish events with a limited number
+> of seats and others book them. The forms are simple; the interesting part
+> is correctness under concurrency.
+>
+> Architecture: one Express server serves the React app and a REST API from
+> one origin. Postgres is the source of truth; Redis holds only things I can
+> lose: a list cache, rate-limit counters and a pub/sub channel.
+>
+> Booking is one transaction. It inserts the idempotency key, then runs one
+> conditional `UPDATE ... SET seats_booked = seats_booked + 1 WHERE
+> seats_booked < total_seats AND the event is scheduled and upcoming`. The
+> row lock makes concurrent bookings queue and re-check the condition, so
+> overbooking is impossible; a concurrency test races 25 users for 5 seats.
+> A partial unique index allows one active booking per person.
+>
+> Retries are safe because the client sends an Idempotency-Key; it's stored
+> in the same transaction as the booking with the response, so a retry gets
+> the original 201 instead of a second booking.
+>
+> Seat counts update live with Server-Sent Events. After commit, the server
+> publishes the new absolute values plus a version number to Redis; every
+> instance forwards it to its open streams, and the browser ignores anything
+> older than what it has and refetches on reconnect.
+>
+> Auth is a 15-minute JWT in memory plus a rotating refresh token in an
+> HttpOnly cookie, with reuse detection. Login, sign-up and booking are
+> rate-limited in Redis, failing open if Redis is down.
+>
+> It's tested against real Postgres and Redis, and CI only deploys `main`
+> after the migrations succeed. At 100x I'd add a load balancer (the servers
+> are already stateless), PgBouncer and read replicas, a token bucket, and
+> optimistic locking for edits."
+
+### The 10 most likely interview questions
+
+1. **How do you stop two people booking the last seat?** *One conditional
+   `UPDATE` (`WHERE seats_booked < total_seats`) inside a transaction. The
+   row lock serializes concurrent bookings of the same event and each
+   re-checks the condition; zero rows updated means full. A `CHECK`
+   constraint is the backstop, and a concurrency test proves it.*
+2. **Why not `SELECT` the count, then `INSERT`?** *Two transactions can both
+   read "4 of 5" and both insert: a race between check and act. Making the
+   check part of the write removes the gap.*
+3. **What happens if a booking request times out and the client retries?**
+   *It sends the same Idempotency-Key. The key row was stored with the 201
+   in the booking's transaction, so the retry gets the original response
+   and no second booking. Failed attempts aren't stored, so they re-run.*
+4. **Why store idempotency keys in Postgres, not Redis?** *They must commit
+   atomically with the booking; across two stores you can get one without
+   the other.*
+5. **How does the live seat count work with several servers?** *Each server
+   publishes changes to Redis pub/sub after commit and forwards messages to
+   its own SSE connections. Messages carry absolute values and a version so
+   lost or reordered ones are harmless, and the client refetches on
+   reconnect.*
+6. **Why SSE and not WebSockets?** *Data only flows server to browser. SSE is
+   plain HTTP, built into browsers, reconnects automatically and needs no
+   library.*
+7. **How do sessions work, and what if a refresh token is stolen?** *Short
+   JWT in memory, opaque refresh token in an HttpOnly, Secure, SameSite
+   cookie, stored hashed. Every refresh rotates it; reusing a rotated token
+   (after a 10 s grace for parallel tabs) revokes the whole family.*
+8. **What happens when Redis goes down?** *The site keeps working: the list
+   comes from Postgres, rate limits fail open with a throttled warning, live
+   messages are lost (pages refetch), and health reports Redis "degraded"
+   but returns 200.*
+9. **How is the event list cached and invalidated?** *Cache-aside with a
+   30 s TTL; keys include a version number, so invalidating every page is
+   one `INCR`. Readers read the version before querying, so a stale page
+   lands in a namespace nobody reads. Bookings don't invalidate; the event
+   page is live instead.*
+10. **What would you change at 100x users?** *Several stateless instances
+    behind a load balancer, PgBouncer and read replicas, a token bucket or
+    sliding window, caps on SSE connections, cache stampede protection,
+    optimistic locking for edits, and parallel tests with per-worker
+    databases.*
+
+Also worth having ready: why keyset pagination (stable pages, index-backed,
+no `OFFSET` scan); why migrations are forward-only with expand/contract
+(they run before the new code is live); why 404 instead of 403 for someone
+else's booking (a 403 would reveal it exists); why login compares against
+a dummy hash (equal timing, so no email enumeration).

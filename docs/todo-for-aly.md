@@ -3,6 +3,33 @@
 Things only you can do (accounts, real secrets, GitHub settings), plus
 decisions I made on my own that you should confirm. Grouped by issue.
 
+## Start here: top priorities
+
+In this order. The details are in the issue sections below.
+
+1. **Review `build-all`** before anything reaches `main`: read
+   `docs/build-log.md` issue by issue and answer its explain-back questions.
+   CLAUDE.md's rule still holds: a line you can't explain gets rewritten or
+   explained before it's merged.
+2. **Confirm (or overturn) the decisions** I made on my own: every
+   "Decisions to confirm" list below. The short version is the table
+   "Decisions that changed during the build" at the end of
+   `docs/design.md`; each one is also marked "(changed during build: ...)"
+   in `docs/prd.md`. Tell me any you want changed.
+3. **Accounts and secrets for the deploy** (issue 004, steps 1 to 6): Neon,
+   Upstash, a production `JWT_SECRET`, Render (auto-deploy off, health check
+   `/v1/health`), and the four GitHub secrets. Do these *before* merging, or
+   the `deploy` job on `main` fails.
+4. **Merge `build-all` into `main`** through a PR (004 step 7), check the
+   live site (004 step 8), then run the nightly reset once by hand and try
+   the demo login on the live site (020).
+5. **Fill in the live link** in `README.md` and take the **screenshots**
+   (021 below).
+6. **Hand checks in a browser** listed in 005, 006, 007, 008 and 018, and
+   tick the remaining boxes in those issue files (`issues/done/`).
+7. **The mock interview** (owed after the build), then tick "I can explain
+   every section without notes" in `issues/done/021-readme-and-design-doc.md`.
+
 
 ## 004 Deploy pipeline
 
@@ -436,3 +463,50 @@ Decisions to confirm:
    attendee made on other users' events stay. Stored idempotent answers that
    point at a deleted demo booking are deleted too.
 
+## 021 README and design doc
+
+Docs only; no code changed. What's left is yours:
+
+1. **Fill in the live link.** After the first successful deploy (004), open
+   `README.md` and replace `https://<app>.onrender.com` (near the top, the
+   "Live demo" line) with your Render URL, e.g.
+   `https://event-booking-xxxx.onrender.com`. Check it opens the site.
+2. **Take the five screenshots.** The README already links to these files;
+   they show as broken images until you add them. Use your local copy, so no
+   real people's data appears (or the live site right after the nightly
+   reset).
+   1. Start everything: `docker compose up -d --wait`,
+      `npm run migrate -w api`, `npm run reset-demo -w api` (this empties
+      your local data and seeds the demo; use `npm run seed -w api` instead
+      to keep your data), then `npm run dev -w api` and `npm run dev -w web`.
+   2. Use a browser window about 1280 x 800. Capture with Windows'
+      Snipping Tool (`Win+Shift+S`, window mode) or Chrome DevTools
+      (`Ctrl+Shift+P` → "Capture screenshot"). Save as PNG in
+      `docs/screenshots/` (create the folder) with exactly these names:
+   3. `event-list.png`: http://localhost:5173/ logged out, showing the demo
+      banner, several events and **Load more** if visible.
+   4. `login.png`: http://localhost:5173/login (both the Log in and Sign up
+      forms). Leave the fields empty, or type a `@example.com` address.
+   5. `event-page.png`: log in as `demo@example.com` / `demo-password`, open
+      the event with 1 seat left from the list. Ideally book it, so the
+      page shows "Cancel booking" and 0 seats left. (To show the live
+      count, open the same event in a second window first, then book in
+      the first: the second updates by itself.)
+   6. `my-bookings.png`: still as the demo user, book one more event, then
+      open **My bookings** (Upcoming tab).
+   7. `my-events.png`: the demo organizers can't log in, so sign up a new
+      local account (e.g. `organizer@example.com`), create two events on
+      **My events**, log out, book one as the demo user, log back in as the
+      organizer, open **My events** and click **Show attendees** on it.
+   8. Check each image shows no real email or password, then commit:
+      `git add docs/screenshots && git commit -m "docs: screenshots"`.
+3. **Read `docs/design.md` and the new README top to bottom.** Especially the
+   "What I'd change at 100x users" and "Decisions that changed during the
+   build" sections, and the PRD edits marked "(changed during build: ...)".
+   Say if any change of the PRD should be undone instead.
+4. **"I can explain every section without notes"** in
+   `issues/done/021-readme-and-design-doc.md` is yours to tick, after the mock
+   interview. The build log's 021 entry has a 2-minute explanation script and
+   the 10 most likely interview questions to practise with.
+5. Issue 022 (nginx in front of two API instances) will add its own README
+   section, where the placeholder comment is after "Tests and type checks".
