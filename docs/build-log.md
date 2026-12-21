@@ -3191,3 +3191,134 @@ also carries `title`, `location` and `startsAt`:
     public data only and the same for everyone; a test checks it.*
 14. Is an `INVALID_CURSOR` answer cached? *No, only successful pages; the
     loader threw, so nothing was stored.*
+
+---
+
+## 020 Demo seed and nightly reset
+
+### What was built
+
+- `api/src/seed.ts`: the demo data and two functions.
+  - `seedDemo(db, { now?, bcryptCost })` adds the demo data, or puts it back
+    the way the seed makes it. One transaction: (1) upsert the demo users by
+    email (2 organizers, the demo attendee, 8 seeded attendees); (2) delete
+    the demo organizers' events from an earlier run, with every booking of
+    them and any stored idempotent answer pointing at those bookings;
+    (3) insert 8 events dated from `now`; (4) insert the bookings;
+    (5) set `seats_booked` from a `count(*)` of the active bookings.
+  - `resetDemo(db, options)`: `truncateDataTables` (from issue 003) then the
+    same seed, in ONE transaction.
+  - `DEMO_ATTENDEE` = `demo@example.com` / `demo-password`: the published
+    login, public by design. Everyone else gets one random password that
+    only exists in memory, so nobody can log in as an organizer and cancel
+    the demo events.
+  - Passwords are hashed *before* the transaction opens (bcrypt is slow on
+    purpose; TRUNCATE locks every table until COMMIT).
+  - `pg_advisory_xact_lock(hashtext('event-booking:demo-seed'))` at the
+    start, so two seeds started at once run one after the other.
+- `api/src/cli/seed.ts` and `api/src/cli/reset-demo.ts`, plus the scripts
+  `seed` and `reset-demo` in `api/package.json`: same pattern as the migrate
+  CLI (read `DATABASE_URL`, `--env-file-if-exists=../.env`, exit code 1 on
+  failure). bcrypt cost 10, like real sign-ups.
+- `.github/workflows/nightly-reset.yml`: cron `0 3 * * *` plus a manual
+  "Run workflow" button. `npm ci`, migrate Neon, then `reset-demo`, both
+  with `secrets.NEON_DATABASE_URL` passed through `env` (never echoed).
+  `concurrency: deploy-main`, the deploy's own group.
+- `web/src/App.tsx` + `styles.css`: a yellow banner above the header on
+  every page: "Demo site: data resets every night at 03:00 UTC."
+- Tests: `api/src/seed.test.ts` (9): about 8 events from 2 organizers, one
+  with exactly 1 seat left, invariant holds; dates relative to a given
+  `now`; with the real clock every event is in the public list; seed twice
+  = same snapshot; demo login works through `POST /v1/auth/login`; an
+  existing demo account gets its password back; other users' events
+  survive while their bookings of demo events go; reset empties everything
+  then seeds. `api/src/cli/seed.test.ts` (4): the real commands as separate
+  processes against a throwaway database (seed twice, reset, unmigrated
+  database = exit 1, no `DATABASE_URL` = exit 1).
+- README: "Try the demo" (the login) and "Demo data: seed and nightly reset".
+
+### Concepts, with examples
+
+- **Idempotent seed script.** Running it once or five times ends in the same
+  state. Example: `INSERT ... ON CONFLICT (email) DO UPDATE` makes the demo
+  user exist exactly once with the published password, whether or not it
+  was there before; "delete the demo organizers' events, then create them"
+  means the 8 events never become 16. That's what makes `npm run seed` safe
+  to re-run and safe in a scheduled job.
+- **Seed data relative to now.** Hard-coded dates ("2027-01-15") turn into
+  past events and the demo looks dead. We compute midnight UTC of the day
+  the seed runs, then add days and a time: run on 10 March at 15:45 UTC,
+  "days 3, 18:00" becomes 13 March 18:00 UTC. The smallest offset is 2 days,
+  so even a run at 23:59 leaves every event more than a day ahead.
+- **Bounding abuse without moderation.** There's no admin role, so nobody
+  can remove spam. Instead it is bounded: event creation is rate-limited
+  (10 per hour per user) and everything is wiped every night. Worst case,
+  spam lives under 24 hours.
+- **Cron in CI.** `0 3 * * *` = minute 0, hour 3, every day. GitHub cron is
+  always UTC (so the banner says UTC), runs only from the default branch
+  (it won't fire from `build-all`), and may start late when GitHub is busy.
+- **Truncation vs deletion.** `DELETE` removes rows one by one, fires
+  checks for foreign keys and leaves ids counting up. `TRUNCATE ... RESTART
+  IDENTITY CASCADE` empties whole tables at once and restarts ids at 1. The
+  reset uses TRUNCATE (everything goes); the seed uses DELETE (only its own
+  rows go, other users' events stay). The app itself never hard-deletes
+  (cancel = a status change); the seed may, because it owns those rows.
+- **Transactional reset.** TRUNCATE is transactional in Postgres. If the
+  seed fails halfway, the ROLLBACK brings yesterday's data back instead of
+  leaving an empty site.
+- **Why migrations run before the reset.** The seed writes to the current
+  schema. If a new migration was merged but the deploy hasn't run yet, the
+  reset would hit a missing column. Migrations are idempotent (applied files
+  are skipped), so running them first costs nothing on a normal night.
+- **Keeping derived counters consistent.** `seats_booked` is a copy of
+  "how many active bookings". The seed doesn't type the numbers in; it
+  inserts the bookings and then sets `seats_booked = count(*)` of them, so
+  the two can't disagree. The CHECK `seats_booked <= total_seats` would
+  refuse a seed that overbooked.
+- **Concurrency group shared with the deploy.** A reset and a deploy never
+  run at the same time, so the reset never truncates mid-migration.
+
+### Interview lines
+
+- "The public demo has no moderation; I bound abuse instead: rate limits
+  on creation, and a nightly GitHub Action that truncates and reseeds."
+- "The seed is idempotent: upserts for users, delete-and-recreate for the
+  demo events, all in one transaction. Dates are relative to the run, so
+  the demo never goes stale."
+- "The reset is TRUNCATE plus seed in one transaction: if the seed fails,
+  the old data is still there."
+- "I derive the denormalized counter from the rows instead of writing
+  numbers by hand, and the same invariant check as the booking tests runs
+  after seeding."
+- "The nightly job runs migrations first, and shares the deploy's
+  concurrency group so it never overlaps a deploy."
+
+### Explain-back questions
+
+1. What does "idempotent" mean for the seed? *Running it twice gives the
+   same result as running it once: no duplicate users, events or bookings.*
+2. Why `ON CONFLICT (email) DO UPDATE` and not delete-and-insert for users?
+   *Updating keeps the user's id, so their tokens and bookings elsewhere
+   still point at them, and it resets the demo password.*
+3. Why are event dates computed from `now`? *Fixed dates go into the past;
+   relative ones are always upcoming.*
+4. Why does the seed set `seats_booked` with a `count(*)` instead of a
+   number? *So the counter can't disagree with the bookings table.*
+5. Why truncate and seed in one transaction? *If the seed fails, the
+   truncate rolls back and the site keeps yesterday's data.*
+6. Why hash the passwords before opening the transaction? *bcrypt is slow
+   on purpose and TRUNCATE locks the tables until commit; keep the locks
+   short.*
+7. Why does the workflow migrate first? *The seed needs the latest schema;
+   applied migrations are skipped, so it's safe every night.*
+8. Why won't the 03:00 run happen from `build-all`? *Scheduled workflows run
+   only from the default branch.*
+9. Why is the banner in UTC? *GitHub cron is UTC; each visitor's local time
+   differs.*
+10. Why can't visitors log in as the demo organizers? *Their password is
+    random and never stored; otherwise anyone could cancel the demo events.*
+11. Is `demo-password` a leaked secret? *No: it's published on purpose, and
+    the account is wiped every night.*
+12. What can be stale right after a reset? *The Redis list cache, for up to
+    its 30 s TTL; we accepted it rather than add a Redis secret to the
+    workflow.*

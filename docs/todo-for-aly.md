@@ -398,3 +398,41 @@ confirm:
    different (valid) filters or cursors, each living 30 s. Fine at portfolio
    scale; on Upstash's free tier watch memory if the list is ever hammered.
 
+## 020 Demo seed and nightly reset
+
+No new secret: the workflow uses `NEON_DATABASE_URL` from issue 004.
+
+1. **After merging to `main`, run it once by hand:** GitHub → **Actions** →
+   **Nightly demo reset** → **Run workflow** (branch `main`). Both steps
+   should be green, then the live site shows the 8 demo events. Scheduled
+   workflows only run from the default branch, so nothing happens at 03:00
+   until this file is on `main`. (GitHub also turns off schedules in a repo
+   with no activity for 60 days; re-enable it in the Actions tab if so.)
+2. **Log in on the live site** as `demo@example.com` / `demo-password` and
+   book a seat, to check the published login works.
+
+Decisions to confirm:
+
+1. **The demo password `demo-password` is public by design**, in the README
+   and in `api/src/seed.ts`. It is not a secret and isn't in `.env`.
+2. **Only the demo attendee can log in.** The two organizers and the 8
+   seeded attendees get a random password that is never stored or printed,
+   so visitors can't edit or cancel the demo events for everyone. If you'd
+   like a published organizer login too (to show "My events" and the
+   attendee list), it's a one-line change, at the cost of visitors being
+   able to cancel the demo events until the next reset.
+3. **Same concurrency group as the deploy (`deploy-main`).** A reset never
+   runs while a deploy is migrating, and vice versa. Side effect: GitHub
+   keeps at most one *waiting* run per group, so if a deploy is running at
+   03:00 and another push to `main` arrives while the reset waits, the
+   waiting reset is replaced and that night is skipped. Rare; run it by hand
+   if it happens.
+4. **The Redis list cache is not cleared by the reset**, so for up to 30 s
+   after 03:00 UTC the home page can still list yesterday's events (opening
+   one gives "not found"). Clearing it would need `REDIS_URL` as a new
+   GitHub secret. Say if you want that.
+5. **`npm run seed` on top of existing data** replaces only the demo
+   organizers' events (and everyone's bookings of them). Bookings the demo
+   attendee made on other users' events stay. Stored idempotent answers that
+   point at a deleted demo booking are deleted too.
+

@@ -8,6 +8,17 @@ under concurrent requests, safe retries, live seat counts.
 - Scope (source of truth): [docs/prd.md](docs/prd.md)
 - Design decisions and trade-offs: [docs/design.md](docs/design.md)
 
+## Try the demo
+
+Log in as the demo attendee to book seats without signing up:
+
+- Email: `demo@example.com`
+- Password: `demo-password`
+
+This login is public on purpose (it's not a secret): anyone can use the
+account, so expect other people's bookings on it. The demo data resets every
+night at 03:00 UTC (see [Demo data](#demo-data-seed-and-nightly-reset)).
+
 ## Stack
 
 TypeScript (strict) everywhere. API: Node.js + Express. Web: React + Vite.
@@ -57,6 +68,9 @@ You need **Node.js 22+** and **Docker** (Docker Desktop on Windows/macOS).
    npm run migrate -w api
    ```
 
+   Optional: add the demo events and the demo login (`demo@example.com` /
+   `demo-password`) with `npm run seed -w api`.
+
 5. Start the API and the web app, each in its own terminal:
 
    ```
@@ -101,6 +115,39 @@ npm run migrate -w api   # applies pending files to DATABASE_URL from .env
   only in a later release drop the old one. A failed deploy is then "stale",
   never "broken". (A migration that takes a heavy table lock can still block
   queries while it runs.)
+
+## Demo data: seed and nightly reset
+
+```
+npm run seed -w api         # add the demo data to DATABASE_URL (safe to re-run)
+npm run reset-demo -w api   # EMPTY every data table, then seed
+```
+
+The seed (`api/src/seed.ts`) creates two demo organizers, 8 upcoming events
+with realistic titles, a few bookings (one event has exactly 1 seat left),
+and the demo attendee above. Event dates are relative to when it runs
+(2 to 21 days ahead, at fixed UTC times), so they are always upcoming.
+
+- **Idempotent:** running `seed` again gives the same result. Demo users are
+  upserted by email (the demo password is put back); the demo organizers'
+  events, with everyone's bookings of them, are deleted and created again.
+  Other users' events are left alone.
+- **`reset-demo`** truncates every data table (users, tokens, events,
+  bookings, idempotency keys) and seeds, in one transaction: if the seed
+  fails, nothing is lost. Locally this wipes your development data too.
+- Only the demo attendee can log in. The organizers and the seeded attendees
+  have a random password that is never stored or printed, so visitors can't
+  edit or cancel the demo events.
+
+**Nightly reset.** `.github/workflows/nightly-reset.yml` runs at 03:00 UTC
+(and by hand with **Run workflow** in the Actions tab): migrations first,
+then `reset-demo` against Neon, using the `NEON_DATABASE_URL` secret. It
+shares the `deploy-main` concurrency group with the deploy, so it never runs
+in the middle of one. Every page shows "Demo site: data resets every night at
+03:00 UTC." Scheduled workflows only run from the default branch (`main`),
+and GitHub may start them a few minutes late. The Redis list cache isn't
+touched: for up to 30 s after a reset the home page may still list
+yesterday's events (opening one gives "not found").
 
 ## Tests and type checks
 

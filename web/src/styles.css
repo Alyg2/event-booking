@@ -14,6 +14,15 @@ a {
   color: #0b5cad;
 }
 
+.demo-banner {
+  margin: 0;
+  padding: 0.4rem 1.5rem;
+  background: #fff8c5;
+  border-bottom: 1px solid #e3d26f;
+  text-align: center;
+  font-size: 0.9rem;
+}
+
 .site-header {
   display: flex;
   justify-content: space-between;

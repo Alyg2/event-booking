@@ -45,6 +45,10 @@ export function App() {
 
   return (
     <>
+      {/* On every page: the public demo is wiped and reseeded nightly (issue 020). */}
+      <p className="demo-banner" role="note">
+        Demo site: data resets every night at 03:00 UTC.
+      </p>
       <header className="site-header">
         <Link to="/">Event booking</Link>
         <nav>
