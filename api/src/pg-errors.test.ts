@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isUniqueViolation } from "./pg-errors.js";
+import { isCheckViolation, isUniqueViolation } from "./pg-errors.js";
 
 // What pg throws: an Error carrying Postgres's SQLSTATE code and, for
 // constraint errors, the constraint's name.
@@ -20,5 +20,24 @@ describe("isUniqueViolation", () => {
     expect(isUniqueViolation(pgError("23514", "users_email_key"), "users_email_key")).toBe(false);
     expect(isUniqueViolation("23505", "users_email_key")).toBe(false);
     expect(isUniqueViolation(null, "users_email_key")).toBe(false);
+  });
+});
+
+describe("isCheckViolation", () => {
+  it("recognises 23514 on the named constraint", () => {
+    expect(isCheckViolation(pgError("23514", "events_seats_booked_within_total"), "events_seats_booked_within_total")).toBe(
+      true,
+    );
+  });
+
+  it("ignores a check violation on another constraint, so it isn't mislabelled", () => {
+    expect(isCheckViolation(pgError("23514", "events_total_seats_range"), "events_seats_booked_within_total")).toBe(false);
+  });
+
+  it("ignores other Postgres errors and things that aren't errors", () => {
+    expect(isCheckViolation(pgError("23505", "events_seats_booked_within_total"), "events_seats_booked_within_total")).toBe(
+      false,
+    );
+    expect(isCheckViolation(undefined, "events_seats_booked_within_total")).toBe(false);
   });
 });

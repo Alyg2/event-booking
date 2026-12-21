@@ -4,17 +4,18 @@ import { limitSchema } from "../pagination.js";
 // The largest value of a Postgres integer (int4) column, like events.id.
 const MAX_INT4 = 2_147_483_647;
 
-// The body of POST /v1/events. JSON fields are camelCase; the SQL columns are
-// snake_case; the service maps between them.
+// The editable fields of an event and their limits, shared by create and
+// edit so the two can never disagree. JSON fields are camelCase; the SQL
+// columns are snake_case; the service maps between them.
 //
 // `now` is the app's clock, so "in the future" uses the same clock as
 // everything else (and tests can move it). The database never sees a past
-// start time from this endpoint, but the column has no such CHECK: tests and
+// start time from these endpoints, but the column has no such CHECK: tests and
 // the seed need to write past events directly.
-export function createEventSchema(now: () => Date) {
-  return z.object({
+function eventFields(now: () => Date) {
+  return {
     title: z.string().trim().min(1, "Required").max(120, "Must be at most 120 characters"),
-    description: z.string().trim().max(5000, "Must be at most 5000 characters").default(""),
+    description: z.string().trim().max(5000, "Must be at most 5000 characters"),
     location: z.string().trim().min(1, "Required").max(200, "Must be at most 200 characters"),
     // An ISO 8601 instant that says which timezone it is in: "...Z" or
     // "...+01:00". "2027-01-15T19:30" is refused: 19:30 where? The API never
@@ -27,10 +28,37 @@ export function createEventSchema(now: () => Date) {
       .int("Must be a whole number")
       .min(1, "Must be at least 1")
       .max(10000, "Must be at most 10000"),
-  });
+  };
+}
+
+// The body of POST /v1/events. Unknown fields (seatsBooked, status...) are
+// dropped.
+export function createEventSchema(now: () => Date) {
+  const fields = eventFields(now);
+  return z.object({ ...fields, description: fields.description.default("") });
 }
 
 export type CreateEventInput = z.infer<ReturnType<typeof createEventSchema>>;
+
+// The body of PATCH /v1/events/:id: any non-empty subset of the five
+// editable fields, with the same limits as create. A field left out stays
+// as it is; null is refused (no column can be empty). Strict: an unknown
+// field like seatsBooked or status is a 400, not silently dropped, so a
+// client that thinks it changed something hears that it didn't.
+export function editEventSchema(now: () => Date) {
+  const fields = eventFields(now);
+  return z
+    .strictObject({
+      title: fields.title.optional(),
+      description: fields.description.optional(),
+      location: fields.location.optional(),
+      startsAt: fields.startsAt.optional(),
+      totalSeats: fields.totalSeats.optional(),
+    })
+    .refine((input) => Object.values(input).some((value) => value !== undefined), "Send at least one field to change");
+}
+
+export type EditEventInput = z.infer<ReturnType<typeof editEventSchema>>;
 
 // The :id in /v1/events/:id. Digits only, no leading zero, and small enough
 // for the integer id column: "99999999999" would make Postgres throw

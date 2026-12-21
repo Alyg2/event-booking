@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { createEventSchema, cursorKeySchema, eventIdSchema, listEventsQuerySchema } from "./schemas.js";
+import {
+  createEventSchema,
+  cursorKeySchema,
+  editEventSchema,
+  eventIdSchema,
+  listEventsQuerySchema,
+} from "./schemas.js";
 
 const now = new Date("2026-12-21T12:00:00Z");
 const schema = createEventSchema(() => now);
@@ -149,6 +155,57 @@ describe("cursorKeySchema", () => {
       { startsAt: "2030-01-01T19:00:00.000000Z", id: 1.5 },
     ]) {
       expect(cursorKeySchema.safeParse(key).success, JSON.stringify(key)).toBe(false);
+    }
+  });
+});
+
+describe("editEventSchema", () => {
+  const edit = editEventSchema(() => now);
+
+  it("accepts any one field on its own, trimmed, and adds nothing else", () => {
+    expect(edit.parse({ title: "  New title " })).toEqual({ title: "New title" });
+    expect(edit.parse({ description: "" })).toEqual({ description: "" });
+    expect(edit.parse({ location: " Hall B " })).toEqual({ location: "Hall B" });
+    expect(edit.parse({ startsAt: "2027-02-01T19:00:00+01:00" })).toEqual({ startsAt: "2027-02-01T19:00:00+01:00" });
+    expect(edit.parse({ totalSeats: 5 })).toEqual({ totalSeats: 5 });
+  });
+
+  it("accepts all five fields at once", () => {
+    const all = { ...valid, description: "Bring a friend" };
+    expect(edit.parse(all)).toEqual(all);
+  });
+
+  it("uses the same limits as create", () => {
+    for (const body of [
+      { title: "" },
+      { title: "   " },
+      { title: "a".repeat(121) },
+      { description: "a".repeat(5001) },
+      { location: "" },
+      { location: "a".repeat(201) },
+      { startsAt: "2027-01-15T19:30:00" },
+      { startsAt: "2026-12-21T12:00:00Z" },
+      { totalSeats: 0 },
+      { totalSeats: 10001 },
+      { totalSeats: 2.5 },
+    ]) {
+      expect(edit.safeParse(body).success, JSON.stringify(body)).toBe(false);
+    }
+  });
+
+  it("refuses null: a field is either sent with a value or left out", () => {
+    for (const key of ["title", "description", "location", "startsAt", "totalSeats"]) {
+      expect(edit.safeParse({ [key]: null }).success, key).toBe(false);
+    }
+  });
+
+  it("refuses an empty body: an edit has to change something", () => {
+    expect(edit.safeParse({}).success).toBe(false);
+  });
+
+  it("refuses fields that can't be edited, rather than silently dropping them", () => {
+    for (const body of [{ seatsBooked: 0 }, { status: "cancelled" }, { organizerId: 7 }, { title: "x", version: 9 }]) {
+      expect(edit.safeParse(body).success, JSON.stringify(body)).toBe(false);
     }
   });
 });

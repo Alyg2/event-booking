@@ -2,7 +2,7 @@ import express from "express";
 import { requireAuth, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
 import { parse } from "../validation.js";
-import { createEventSchema, eventIdSchema, listEventsQuerySchema, listMyEventsQuerySchema } from "./schemas.js";
+import { createEventSchema, editEventSchema, eventIdSchema, listEventsQuerySchema, listMyEventsQuerySchema } from "./schemas.js";
 import { eventNotFound, type EventsService } from "./service.js";
 
 export function eventsRouter({
@@ -16,6 +16,7 @@ export function eventsRouter({
 }): express.Router {
   const router = express.Router();
   const createSchema = createEventSchema(now);
+  const editSchema = editEventSchema(now);
 
   // Any logged-in user can organize. The organizer is whoever the access
   // token says, never a field in the body. (Rate limit: issue 017.)
@@ -50,6 +51,15 @@ export function eventsRouter({
   // a repeat is 200 with the same state. 401, 403, 404, 409 EVENT_STARTED.
   router.post("/events/:id/cancel", requireAuth(auth), async (req, res) => {
     res.json(await events.cancel(parse(eventIdSchema, req.params.id), userIdOf(req)));
+  });
+
+  // Owner only. PATCH, not PUT: the body holds only the fields to change.
+  // 200 with the updated event; 400, 401, 403, 404, 409 EVENT_CANCELLED /
+  // EVENT_STARTED / SEATS_BELOW_BOOKED. Last write wins (no optimistic
+  // locking in v1). The id is validated before the body.
+  router.patch("/events/:id", requireAuth(auth), async (req, res) => {
+    const id = parse(eventIdSchema, req.params.id);
+    res.json(await events.edit(id, userIdOf(req), parse(editSchema, req.body)));
   });
 
   return router;

@@ -1,10 +1,12 @@
 import type pg from "pg";
 import { AppError } from "../errors.js";
+import { isCheckViolation } from "../pg-errors.js";
 import { buildPage, decodeCursor, type Page } from "../pagination.js";
 import {
   cursorKeySchema,
   type CreateEventInput,
   type CursorKey,
+  type EditEventInput,
   type ListEventsQuery,
   type ListMyEventsQuery,
 } from "./schemas.js";
@@ -152,7 +154,45 @@ export type EventsService = {
   // Cancel an event as userId. Idempotent: an already-cancelled event is
   // returned as it is. Throws AppError 404 / 403 / 409 EVENT_STARTED.
   cancel(id: number, userId: number): Promise<PublicEvent>;
+  // Edit an event as userId: only the fields given change. Throws AppError
+  // 404 / 403 / 409 EVENT_CANCELLED / EVENT_STARTED / SEATS_BELOW_BOOKED.
+  edit(id: number, userId: number, input: EditEventInput): Promise<PublicEvent>;
 };
+
+// One edit as one conditional UPDATE. The SQL text is fixed: every column
+// name is written here, and every value travels as a $n parameter, so
+// nothing a client sends can become SQL. A field the client left out is
+// sent as NULL, and COALESCE($n, column) keeps the column's current value.
+// That's safe because none of these columns can be NULL (the schema also
+// refuses null), so NULL can only ever mean "not sent". The ::text,
+// ::timestamptz, ::integer casts tell Postgres each parameter's type, which
+// it can't infer from a bare NULL.
+//
+// On the right of SET, a column name means the row's OLD value. So
+// details_changed_at compares new against old with IS DISTINCT FROM (a
+// NULL-safe "!="): sending the location it already has, or the same instant
+// in another timezone, is not a change and leaves the label alone.
+//
+// The WHERE holds the rules (mine, scheduled, not started), checked under
+// the row lock, exactly like cancel. If total_seats would drop below
+// seats_booked, the events_seats_booked_within_total CHECK fails (23514)
+// and the whole statement changes nothing.
+export const EDIT_EVENT_SQL = `UPDATE events
+SET title = COALESCE($3::text, title),
+    description = COALESCE($4::text, description),
+    location = COALESCE($5::text, location),
+    starts_at = COALESCE($6::timestamptz, starts_at),
+    total_seats = COALESCE($7::integer, total_seats),
+    details_changed_at = CASE
+      WHEN COALESCE($5::text, location) IS DISTINCT FROM location
+        OR COALESCE($6::timestamptz, starts_at) IS DISTINCT FROM starts_at
+      THEN now()
+      ELSE details_changed_at
+    END,
+    version = version + 1,
+    updated_at = now()
+WHERE id = $1 AND organizer_id = $2 AND status = 'scheduled' AND starts_at > now()
+RETURNING id`;
 
 export function createEventsService({ db }: { db: pg.Pool }): EventsService {
   async function getOne(id: number): Promise<PublicEvent | null> {
@@ -295,6 +335,57 @@ export function createEventsService({ db }: { db: pg.Pool }): EventsService {
         // starts_at, issue 011). Try once more.
       }
       throw new Error(`cancel of event ${id} kept racing with other changes`);
+    },
+
+    async edit(id, userId, input) {
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        let rowCount: number | null;
+        try {
+          ({ rowCount } = await db.query(EDIT_EVENT_SQL, [
+            id,
+            userId,
+            input.title ?? null,
+            input.description ?? null,
+            input.location ?? null,
+            input.startsAt ?? null,
+            input.totalSeats ?? null,
+          ]));
+        } catch (err) {
+          // The database, not a SELECT-then-check in JavaScript, decides
+          // whether there are enough seats: it checks the row as it is at
+          // the moment of the write, after any booking that got the lock first.
+          if (isCheckViolation(err, "events_seats_booked_within_total")) {
+            throw new AppError(409, "SEATS_BELOW_BOOKED", "Total seats can't be lower than the seats already booked");
+          }
+          throw err;
+        }
+        if (rowCount === 1) {
+          // AFTER COMMIT hooks go here, as in cancel: publish the live
+          // update with the new version (issue 018) and invalidate the
+          // public list cache (issue 019). The UPDATE is its own
+          // transaction, so by this line it is committed.
+          const event = await getOne(id);
+          if (!event) throw new Error(`event ${id} vanished right after edit`);
+          return event;
+        }
+
+        // Zero rows: work out which condition failed, in the same order as
+        // cancel: existence, ownership, then state.
+        const { rows } = await db.query<{ organizer_id: number; status: string; started: boolean }>(
+          "SELECT organizer_id, status, starts_at <= now() AS started FROM events WHERE id = $1",
+          [id],
+        );
+        const row = rows[0];
+        if (!row) throw eventNotFound();
+        if (row.organizer_id !== userId) {
+          throw new AppError(403, "FORBIDDEN", "Only the organizer can edit this event");
+        }
+        if (row.status === "cancelled") throw new AppError(409, "EVENT_CANCELLED", "The event has been cancelled");
+        if (row.started) throw new AppError(409, "EVENT_STARTED", "The event has already started");
+        // Looked editable on lookup, yet the UPDATE matched nothing: the row
+        // changed between the two statements. Try once more.
+      }
+      throw new Error(`edit of event ${id} kept racing with other changes`);
     },
   };
 }

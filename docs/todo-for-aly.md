@@ -200,3 +200,17 @@ To try it (with `npm run dev -w api` running and a token from login):
 `curl -s localhost:3000/v1/me/events -H "Authorization: Bearer <token>"` and
 `curl -s -X POST localhost:3000/v1/events/1/cancel -H "Authorization: Bearer <token>"`
 (run the second one twice: same answer). Or open /my-events in the browser.
+
+## 011 Edit event
+
+Nothing for you to set up. Two decisions to confirm:
+
+1. **Unknown fields in the edit body are a 400** (`{"seatsBooked": 0}` or
+   `{"title":"x","status":"cancelled"}` → `400 VALIDATION_FAILED`). Create
+   still silently drops unknown fields (issue 008). For an edit, silently
+   ignoring `status` would make a client think it changed something; say if
+   you'd rather both behave the same.
+2. **An edit that changes nothing still counts as an edit**: sending the
+   same title again returns 200 and bumps `version` (the issue says "every
+   edit bumps version"). `detailsChangedAt` is stricter: it only moves when
+   `startsAt` or `location` actually differ from the stored value.

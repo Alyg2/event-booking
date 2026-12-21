@@ -1486,3 +1486,165 @@ substitute: read an entry, then answer its questions without looking.
 13. Where will live updates and cache invalidation hook in? *Right after
     the successful UPDATE in `cancel`, only on a real change, not on the
     idempotent repeat.*
+
+## 011 Edit event
+
+### What was built
+
+- `api/src/events/schemas.ts`:
+  - `eventFields(now)`: the five editable fields and their limits (title
+    1 to 120, description up to 5000, location 1 to 200, startsAt an
+    instant with a timezone and in the future, totalSeats 1 to 10000), all
+    trimmed. Create and edit both build from it, so the two can never
+    disagree about a limit.
+  - `createEventSchema` now spreads those fields (and keeps
+    `description` defaulting to `""`). Behaviour unchanged.
+  - `editEventSchema(now)`: the body of `PATCH /v1/events/:id`. Every
+    field optional, `null` refused, at least one field required (an empty
+    body is a 400), and *strict*: an unknown field such as `seatsBooked`
+    or `status` is a 400 instead of being dropped.
+- `api/src/pg-errors.ts`: `isCheckViolation(err, constraint)`, the sibling
+  of `isUniqueViolation`: true only for code `23514` on the named
+  constraint.
+- `api/src/events/service.ts`:
+  - `EDIT_EVENT_SQL`: the one `UPDATE` (see "partial updates" below).
+  - `edit(id, userId, input)`: runs it. If Postgres throws `23514` on
+    `events_seats_booked_within_total`, that becomes `409
+    SEATS_BELOW_BOOKED`. If the update matched one row, it reads the event
+    back through the public read path and returns it (the after-commit
+    hook point for 018/019 is marked, as in cancel). If it matched zero
+    rows, one `SELECT` finds out why, in cancel's order: missing 404, not
+    yours 403, cancelled 409 `EVENT_CANCELLED`, started 409
+    `EVENT_STARTED`.
+- `api/src/events/routes.ts`: `PATCH /v1/events/:id` behind
+  `requireAuth`. The user id comes from the token, the id from the path,
+  the changes from the body.
+- No migration: every column (`version`, `details_changed_at`, the named
+  CHECK) has existed since 0003.
+- No web UI: editing is API only in v1 (PRD). README has the endpoint row
+  and a `curl -X PATCH` example.
+- Tests: `api/src/events/edit.test.ts` (21, real database), 6 schema
+  tests, 3 `isCheckViolation` unit tests.
+
+### Concepts, with examples
+
+- **PATCH vs PUT.** `PUT /events/7` means "here is the whole new event,
+  replace it": leave out `description` and, strictly, you've set it to
+  empty. `PATCH /events/7` with `{"location":"Room 2"}` means "change just
+  this". Organizers usually fix one thing (a typo, a new room), so PATCH is
+  the natural fit, and a client can't wipe a field by forgetting it.
+- **Partial updates without SQL injection.** The tempting way is to build
+  `SET` from the body's keys: `"SET " + key + " = '" + value + "'"`. A key
+  like `title = 'x', organizer_id = 99 --` would then hand the event to
+  someone else. Our SQL text never changes: every column name is written in
+  the code, and every value is a `$n` parameter, sent to Postgres
+  separately from the SQL, so a value can never be read as SQL. A field the
+  client left out is sent as `NULL`, and `title = COALESCE($3::text,
+  title)` means "the new title, or if none was sent, the current one".
+  That trick only works because no column here can be NULL (and the schema
+  refuses `null`), so NULL can only mean "not sent". The casts
+  (`::text`, `::timestamptz`, `::integer`) tell Postgres the type of a
+  parameter that may be a bare NULL. The other safe way, building the SET
+  list from a fixed whitelist of column names, is fine too; COALESCE keeps
+  it to one constant string you can read top to bottom.
+- **A CHECK constraint enforces the invariant under concurrency.** Rule:
+  total_seats never below seats_booked. The check-in-code version races.
+  Interleaving with a booking (issue 012): event has 10 seats, 3 booked.
+  The edit reads seats_booked = 3 and decides "lowering to 4 is fine".
+  Meanwhile two bookings commit: seats_booked = 5. The edit writes
+  total_seats = 4. Now 5 people hold seats in a 4-seat event. In our
+  version the edit's `UPDATE` takes the event's row lock. If a booking
+  transaction holds the lock, the edit waits; when the booking commits,
+  Postgres re-reads the committed row (seats_booked = 5), applies the edit
+  (total_seats = 4) and the CHECK `seats_booked <= total_seats` fails, so
+  the edit is refused and nothing changes. The test does exactly this: it
+  opens a transaction that sets seats_booked to 5 and holds it, waits until
+  Postgres reports the edit as waiting on a lock (`pg_stat_activity`,
+  `wait_event_type = 'Lock'`), commits, and gets `409 SEATS_BELOW_BOOKED`.
+  The lock serializes edits, cancels and bookings of the same event; the
+  CHECK is the last word.
+- **Mapping database errors to domain errors via constraint names.**
+  Postgres says *what* went wrong with a code (`23514` = a CHECK failed)
+  and *which rule* with the constraint name. The events table has several
+  CHECKs (seat range, title length, ...). Only
+  `events_seats_booked_within_total` means "below the booked seats", so we
+  match on code and name together. A different CHECK failing (which zod
+  should have caught first) stays an unexpected 500 and gets logged, rather
+  than being mislabelled as a seats problem. That's why 0003 named every
+  constraint.
+- **Last write wins.** Two organizer tabs: tab A changes the title to
+  "Jazz", tab B (opened earlier) changes the location. Both edits apply,
+  because each only sets its own fields. But if both change the title, the
+  later one silently wins. Optimistic locking would fix that and is out of
+  scope (PRD). `version` makes it easy later: the client sends the version
+  it saw (`If-Match: "3"`), the UPDATE adds `AND version = $8`, and zero
+  rows with a current version of 4 means "someone changed it since you
+  looked": `409` (or `412`). No new column needed.
+- **IS DISTINCT FROM and NULL.** In SQL, `NULL = NULL` and `NULL <> 'x'`
+  are both NULL ("unknown"), not true, so a plain `<>` can quietly give
+  the wrong answer when either side is NULL. `a IS DISTINCT FROM b` is
+  always true or false: NULL vs NULL is "not distinct", NULL vs 'x' is
+  "distinct". Here the columns are NOT NULL, but it's the habit that's
+  right for "did this value change?". It also compares values, not text:
+  `2030-01-01T20:00:00+01:00` and `2030-01-01T19:00:00Z` are the same
+  timestamptz, so moving an event "to the same time" isn't a change (a
+  test checks this, and that re-sending the same location isn't either).
+  On the right of `SET`, `location` means the old value, so the CASE
+  compares new against old in one statement.
+- **details_changed_at for the "Updated" label.** Attendees care if the
+  time or place moved, not about a typo in the description. So only those
+  two fields set `details_changed_at = now()`; any other edit keeps the
+  earlier value (tested). Issue 015 uses it to show "Updated" on My
+  bookings: e.g. "changed after you booked" when `details_changed_at` is
+  later than the booking's `created_at`.
+
+### Interview lines
+
+- "Edit is a PATCH: only the fields sent change, as one conditional UPDATE
+  with fixed SQL and parameters; `COALESCE($n, column)` keeps what wasn't
+  sent. No value ever becomes SQL text."
+- "The rule 'never below the seats booked' is a named CHECK constraint, not
+  an if statement. The UPDATE takes the row lock, so it's serialized with
+  bookings, and the CHECK runs against the committed row. A test holds a
+  booking transaction open to prove it."
+- "I map Postgres errors by SQLSTATE plus constraint name: 23514 on
+  `events_seats_booked_within_total` is 409 SEATS_BELOW_BOOKED; any other
+  CHECK stays a logged 500."
+- "Same zero-rows diagnosis as cancel: 404, 403, 409 cancelled, 409
+  started, in that order."
+- "It's last-write-wins in v1; the version column is already there, so
+  optimistic locking is one extra `AND version = $n`."
+- "details_changed_at only moves when time or place really change, using
+  IS DISTINCT FROM against the old value."
+
+### Explain-back questions
+
+1. PATCH or PUT for edit, and why? *PATCH: the body is the change, not the
+   whole event; a missing field means "leave it".*
+2. How do you update only the sent fields without building SQL from the
+   body? *Fixed SQL, `col = COALESCE($n::type, col)`, values as
+   parameters; unsent fields are NULL.*
+3. Why is COALESCE safe here? *No editable column can be NULL and null is
+   refused, so NULL only ever means "not sent".*
+4. Why the `::text` / `::timestamptz` casts? *A bare NULL parameter has no
+   type; the cast tells Postgres what it is.*
+5. Why not check seats_booked in JavaScript before updating? *A booking can
+   commit between the read and the write, leaving more people booked than
+   seats. The CHECK runs at write time under the row lock.*
+6. A booking holds the row lock when the edit arrives. What happens? *The
+   edit waits, then runs against the committed row; if total_seats would
+   now be below seats_booked, the CHECK fails: 409 SEATS_BELOW_BOOKED.*
+7. Why match on the constraint name, not just 23514? *Other CHECKs exist;
+   only this one means "below booked". Others must not be mislabelled.*
+8. What does `{}` or `{"status":"cancelled"}` get? *400 VALIDATION_FAILED:
+   empty edits and unknown fields are refused.*
+9. What's the order of checks when the UPDATE matches nothing? *404
+   missing, 403 not yours, 409 EVENT_CANCELLED, 409 EVENT_STARTED.*
+10. Sending the location it already has: does details_changed_at move?
+    *No: IS DISTINCT FROM the old value is false. version still bumps.*
+11. Why IS DISTINCT FROM instead of `<>`? *`<>` with a NULL gives NULL,
+    not true/false; IS DISTINCT FROM is NULL-safe.*
+12. Two tabs edit the title. Who wins? *The later write. Optimistic locking
+    via `AND version = $n` would turn that into a 409; out of scope.*
+13. Where do live updates and cache invalidation go? *Right after the
+    successful UPDATE in `edit`, as in cancel (issues 018, 019).*
