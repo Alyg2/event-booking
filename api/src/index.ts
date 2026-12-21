@@ -35,12 +35,14 @@ redis.on("error", (err) => logger.warn("redis error", { err }));
 
 const app = createApp({ logger, db, redis });
 
-const server = app.listen(config.PORT, () => {
+// Express 5 calls this both on success and on failure (e.g. port in use),
+// passing the error in the second case.
+const server = app.listen(config.PORT, (err) => {
+  if (err) {
+    logger.error("server failed to start", { err });
+    process.exit(1);
+  }
   logger.info("api listening", { port: config.PORT });
-});
-server.on("error", (err) => {
-  logger.error("server failed to start", { err });
-  process.exit(1);
 });
 
 // Graceful shutdown: on Ctrl+C (SIGINT) or a redeploy (SIGTERM), stop taking

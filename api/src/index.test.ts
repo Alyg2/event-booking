@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -28,5 +29,29 @@ describe("server entry point", () => {
     expect(output).toContain("invalid configuration");
     expect(output).toContain("DATABASE_URL");
     expect(output).toContain("JWT_SECRET");
+  }, 20_000);
+
+  it("exits with code 1, without claiming to listen, when the port is taken", async () => {
+    // Occupy a free port first, so the server can't have it.
+    const blocker = createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, resolve));
+    const { port } = blocker.address() as AddressInfo;
+
+    try {
+      const { code, output } = await runServer({
+        ...process.env,
+        DATABASE_URL: "postgres://unused@localhost:1/unused",
+        REDIS_URL: "redis://localhost:6379/1",
+        JWT_SECRET: "a".repeat(32),
+        TRUST_PROXY_HOPS: "0",
+        PORT: String(port),
+      });
+
+      expect(code).toBe(1);
+      expect(output).toContain("server failed to start");
+      expect(output).not.toContain("api listening");
+    } finally {
+      blocker.close();
+    }
   }, 20_000);
 });
