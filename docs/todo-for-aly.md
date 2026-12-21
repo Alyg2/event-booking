@@ -89,3 +89,23 @@ Decisions to confirm:
   header on 201).
 - The 401 code for a missing, invalid or expired access token is
   `UNAUTHENTICATED` ("Missing or invalid access token").
+
+## 006 Refresh tokens
+
+Nothing needs your accounts. Decisions to confirm:
+
+1. **Sliding 7 days.** Each rotation gives the new token a fresh 7-day
+   expiry, so a user who comes back at least once a week stays logged in
+   (per device). The alternative is a fixed 7 days from login (copy the
+   family's first `expires_at`). I went with sliding, which is what "7
+   days" usually means for refresh tokens.
+2. **Error code.** `POST /v1/auth/refresh` failures return `401
+   UNAUTHENTICATED` with the message "Missing, invalid or expired refresh
+   token" (same code as a bad access token; the PRD only says 401).
+3. **Safari on localhost.** The cookie is `Secure`; Chrome, Edge and
+   Firefox accept that on `http://localhost`, Safari may not. Use one of
+   the others for local testing (production is HTTPS, so no problem there).
+4. **Try it by hand** (`npm run dev`): log in, reload the page (still
+   logged in), click Log out, reload (logged out). In DevTools →
+   Application → Cookies you should see `refresh_token` with HttpOnly,
+   Secure, SameSite Strict and Path `/v1/auth`.

@@ -490,3 +490,225 @@ substitute: read an entry, then answer its questions without looking.
 14. What makes the back button work without a router library? *pushState
     adds history entries; the browser fires `popstate` on back, and we
     re-render from `window.location.pathname`.*
+
+## 006 Refresh tokens
+
+### What was built
+
+- `api/migrations/0002_create_refresh_tokens.sql`: the `refresh_tokens`
+  table. `id`, `user_id` (FK to `users`, `ON DELETE CASCADE`), `family_id
+  uuid DEFAULT gen_random_uuid()`, `token_hash` (named unique constraint),
+  `expires_at`, `revoked_at`, `revoked_reason` (CHECK: `rotated`, `logout`,
+  `reuse_detected`), `created_at`. A second CHECK says `revoked_at` and
+  `revoked_reason` are either both set or both empty. An index on
+  `family_id`, because reuse detection updates "every token in this family".
+- `api/src/auth/refresh-tokens.ts`: `newRefreshToken()` returns `{ token,
+  hash }`: 32 random bytes (`crypto.randomBytes`) as base64url (43
+  characters), and its SHA-256 in hex. `hashRefreshToken(token)`.
+  `REFRESH_TOKEN_TTL_SECONDS` = 7 days.
+- `api/src/auth/cookies.ts`: `setRefreshCookie(res, token)` (HttpOnly,
+  Secure, SameSite=Strict, Path=/v1/auth, Max-Age 7 days, using Express 5's
+  built-in `res.cookie`), `clearRefreshCookie(res)` (same flags, expiry in
+  1970), and `readCookie(header, name)`: ten lines that read one cookie
+  out of a `Cookie: a=1; b=2` header. That's the part of cookie-parser we
+  need, so no dependency.
+- `api/src/transaction.ts`: `withTransaction(pool, work)`: takes one
+  client from the pool, `BEGIN`, runs `work(client)`, `COMMIT`; on any
+  error `ROLLBACK` and rethrow; always releases the client. Booking (issue
+  012) will use it too. Tested: commit, rollback, and no leaked connection
+  (a pool of size 1 still works after both).
+- `api/src/auth/service.ts`:
+  - `signUp` and `logIn` now also return a `refreshToken`: a new row with a
+    new family (`COALESCE($2::uuid, gen_random_uuid())`, `$2` null) and
+    `expires_at = now() + 7 days` on the database clock.
+  - `refresh(token)`, all inside one transaction:
+    1. `UPDATE refresh_tokens SET revoked_at = now(), revoked_reason =
+       'rotated' WHERE token_hash = $1 AND revoked_at IS NULL AND
+       expires_at > now() RETURNING user_id, family_id`. One row back = it
+       was live; insert its successor with the same `family_id`, return a
+       new access token and the new refresh token.
+    2. Zero rows: `SELECT` the row to learn why. Not found or expired →
+       `null` (401). Revoked as `rotated` less than 10 s ago (`revoked_at >
+       now() - 10 seconds`, database clock) → a new access token, but
+       `refreshToken: null` (no new cookie, no new row).
+    3. Anything else (rotated longer ago, logged out, already
+       reuse-detected) → `UPDATE … SET revoked_reason = 'reuse_detected'
+       WHERE family_id = $1 AND revoked_at IS NULL` → `null` (401).
+  - `logOut(token)`: revokes it as `logout` if it is still live; does
+    nothing otherwise (an already-revoked row keeps its first reason).
+- `api/src/auth/routes.ts`: signup/login put the refresh token in the
+  cookie and the rest (`{ user, accessToken }`) in the body (the token is
+  never in JSON). `POST /v1/auth/refresh`: reads the cookie; on success
+  sets the rotated cookie (unless it was a grace-window answer) and returns
+  `{ accessToken }`; on failure clears the cookie and returns `401
+  UNAUTHENTICATED` "Missing, invalid or expired refresh token". `POST
+  /v1/auth/logout`: revoke, clear, `204`, always.
+- Tests: `refresh.test.ts` (16 tests: cookie flags, hash-only storage,
+  7-day lifetime, families per login, rotation chain, grace window,
+  reuse after the window revokes the family (and only that family),
+  logged-out and expired and unknown tokens, two simultaneous refreshes,
+  logout), `cookies.test.ts`, `refresh-tokens.test.ts`,
+  `transaction.test.ts`. The grace-window tests write `revoked_at = now() -
+  interval '11 seconds'` instead of sleeping. Supertest doesn't keep
+  cookies here (the Secure flag stops a cookie jar resending them over
+  http), so tests read `Set-Cookie` and send `Cookie` themselves.
+  I checked that the concurrency test can fail: with `AND revoked_at IS
+  NULL` removed from the UPDATE, both requests rotate and it goes red.
+- Web:
+  - `web/src/api.ts`: `refreshAccessToken()`: `POST /v1/auth/refresh`,
+    store the new access token (or forget it if refused; keep it on a
+    network error). It is **single-flight**: while one refresh is running,
+    every caller gets the same promise. `apiRequest` now, on a 401 for a
+    request that was sent with a token and isn't under `/v1/auth/`,
+    refreshes once and retries once. If the token already changed while
+    the request was out (someone else refreshed), it just retries.
+  - `web/src/auth.ts`: `restoreSession()` (refresh, then `GET /v1/me`;
+    `null` if no session) and `logOut()` (`POST /v1/auth/logout`, then
+    forget the token whatever happened).
+  - `web/src/App.tsx`: calls `restoreSession` once on load (the header
+    shows neither "Log in" nor the name until it answers, to avoid a
+    flash); a **Log out** button next to "Logged in as …".
+  - Tests with a fake `fetch`: retry with the new token, one refresh for
+    two simultaneous 401s, failed refresh returns the 401 without retrying,
+    retry only once, no refresh on `/v1/auth/*` or without a token,
+    restore and log out.
+
+### Concepts, with examples
+
+- **Access token vs. refresh token.** The access token (JWT, 15 min) is
+  sent on every API call and checked with maths only, so it can't be
+  revoked. The refresh token (7 days) is sent to one endpoint only, is
+  checked against the database, and *can* be revoked. Example: you log in
+  Monday 09:00. At 09:15 the access token expires; the app quietly calls
+  refresh and gets a new one. You close the laptop; on Wednesday you open
+  the tab and the cookie still restores your session. If you log out, the
+  refresh token row is revoked and that's it.
+- **Opaque token vs. JWT.** A JWT carries data (`sub: 42`) and a
+  signature; anyone can read it, the server verifies it without a lookup.
+  An opaque token is just random bytes (`q3J9…`, 43 characters) meaning
+  nothing without the database row it points to. For refresh tokens we
+  *want* the lookup: it is where revocation and rotation happen.
+- **Store only a hash.** If someone copies the `refresh_tokens` table (a
+  leaked backup, a SQL injection elsewhere), raw tokens would let them log
+  in as everyone. With only `sha256(token)` stored they have nothing usable:
+  you can't turn a hash back into the token. Why SHA-256 and not bcrypt?
+  bcrypt is slow to stop guessing of *weak passwords*; a 256-bit random
+  token can't be guessed anyway, and a fast hash lets us look rows up by
+  hash with a unique index.
+- **Cookie flags.**
+  - `HttpOnly`: `document.cookie` can't see it. An XSS script can still
+    *make* requests from the page while it runs, but can't copy the token
+    and use it from elsewhere later.
+  - `Secure`: only sent over HTTPS, so nobody on café Wi-Fi sees it.
+    Browsers treat `http://localhost` as secure, so local dev still works.
+  - `SameSite=Strict`: the browser never attaches it to a request started
+    by another site. Example CSRF attack: `evil.com` has a hidden form that
+    POSTs to our `/v1/auth/refresh`; with Strict the cookie isn't sent, so
+    it gets a 401. (It couldn't read our response anyway, but Strict also
+    protects logout and anything we add later.)
+  - `Path=/v1/auth`: sent only to the auth endpoints, not with every
+    `/v1/events` request, which shrinks where it can leak (logs, proxies).
+- **Rotation.** Every refresh kills the token it used and issues a new one.
+  So each refresh token works exactly once, and a copied token goes stale
+  the next time the real owner refreshes.
+- **Token families and reuse detection (theft detection).** All tokens
+  descended from one login share a `family_id`. Timeline: Monday 09:00 you
+  log in (token A, family F). 10:00 malware copies A. 10:05 your app
+  refreshes: A is `rotated`, you get B. 10:30 the thief uses A. A was
+  revoked 25 minutes ago, outside the 10 s window: someone is using a dead
+  token. We can't tell whether it is you or the thief, so we revoke the
+  whole family F (B too). The thief gets a 401; your next refresh with B
+  also gets a 401 and you log in again (new family G). Variant: the thief
+  uses A first at 10:02 (gets B'), then your app sends A at 10:05: same
+  result, family revoked, thief's B' dead. Your laptop's other login (a
+  different family) is untouched; tested.
+- **The grace window (10 seconds).** Two tabs share one cookie. Both wake
+  up after the access token expired and both send refresh with token A at
+  the same moment. The first rotates A → B; without a grace window the
+  second would look like theft and log you out everywhere. So reuse of a
+  token rotated less than 10 s ago gets a new access token only: no new
+  refresh token (the browser already has B from the first response), no
+  new row. After 10 s it's treated as theft again. The trade-off: a thief
+  who uses a token within 10 s of you rotating it gets one 15-minute access
+  token, but can't keep the session going.
+- **Conditional UPDATE for race safety.** "SELECT the token; if live,
+  UPDATE it" has a gap: two requests both read "live" and both rotate (two
+  new tokens, a split family). Instead the UPDATE itself carries the
+  condition `WHERE … revoked_at IS NULL`. Postgres locks the row for the
+  first UPDATE; the second waits, then re-checks the WHERE on the updated
+  row, sees it revoked, and changes 0 rows. 0 rows → the lookup → grace
+  window. The concurrency test fires both at once and checks: both 200,
+  exactly one new cookie, exactly two rows.
+- **Database clock for token times.** Expiry and the grace window use
+  Postgres's `now()`, not the app's clock, so every API instance agrees
+  (no clock skew between servers) and tests move time by writing past
+  timestamps. The access-token expiry still uses the injected app clock.
+- **Single-flight refresh on the client.** Page loads, access token just
+  expired, three requests each get a 401. Without single-flight, three
+  refreshes go out with the same cookie: one rotates, two rely on the grace
+  window. That works but is wasteful, and in a slow network the later ones
+  could fall outside the window and trigger reuse detection. With
+  single-flight the first caller starts the refresh and stores its promise
+  in `refreshInFlight`; the other two `await` that same promise; then all
+  three retry with the new token. One refresh call (unit tested).
+- **Retry once, never loop.** A retry after refresh can still get a 401
+  (e.g. the user was deleted). We return it rather than refreshing again,
+  and never refresh on `/v1/auth/*` (a 401 from login is a real answer).
+
+### Interview lines
+
+- "Access tokens are short-lived stateless JWTs; refresh tokens are opaque,
+  stored as SHA-256 hashes, rotated on every use and grouped into families."
+- "The refresh cookie is HttpOnly, Secure, SameSite=Strict and scoped to
+  /v1/auth, so JavaScript can't read it, it never travels over plain HTTP,
+  other sites can't trigger it, and it isn't sent on normal API calls."
+- "If a rotated token is used again after a 10-second grace window, I
+  assume it was stolen and revoke the whole family, which logs out both the
+  thief and the victim on that device."
+- "The grace window exists because two tabs can refresh with the same
+  cookie at the same instant; I tested it by writing revoked_at in the past,
+  not by sleeping."
+- "Rotation is a conditional UPDATE with RETURNING, so the check and the
+  change are one atomic statement; a concurrency test fires two refreshes
+  at once and proves only one rotation happens."
+- "On the client, refresh is single-flight: concurrent 401s share one
+  in-flight promise, then retry once."
+
+### Explain-back questions
+
+1. Why two kinds of token instead of one long JWT? *A JWT can't be revoked;
+   a short one limits damage, and the revocable refresh token keeps you
+   logged in.*
+2. What does the database store for a refresh token, and why? *Only its
+   SHA-256 hash, so a leaked table can't be used to log in.*
+3. Why is SHA-256 fine here when passwords need bcrypt? *The token is 256
+   random bits; there's nothing to guess, so slowness buys nothing.*
+4. What does HttpOnly stop, and what doesn't it stop? *Stops scripts reading
+   the cookie; doesn't stop an XSS script making requests while the page is
+   open.*
+5. What attack does SameSite=Strict prevent? *CSRF: another site making the
+   browser send our cookie.*
+6. Why `Path=/v1/auth`? *The cookie only goes to the auth endpoints, not
+   with every API request.*
+7. A token rotated 3 s ago is sent again. What happens? *200 with a new
+   access token, no new cookie, no new row.*
+8. The same token 30 s later? *401, the whole family is revoked
+   (`reuse_detected`), the cookie is cleared.*
+9. Why revoke the whole family and not just that token? *We can't tell the
+   thief from the user, and the thief may already hold a newer token in
+   that family.*
+10. Two refreshes with the same token arrive at once. Why can't both
+    rotate? *The UPDATE's `WHERE revoked_at IS NULL`: the second waits for
+    the row lock, re-checks, matches 0 rows, and falls into the grace
+    window.*
+11. Why compare times with Postgres's `now()`? *One clock for all
+    instances, and tests can set timestamps directly.*
+12. What happens to an expired refresh token? *401 and the cookie is
+    cleared; it isn't treated as theft.*
+13. What is single-flight refresh? *Concurrent callers share one in-flight
+    refresh promise, so N 401s cause one refresh call.*
+14. Why retry only once? *If the retry also fails, refreshing again won't
+    help and could loop forever.*
+15. How does the app know who you are after a reload? *It calls refresh
+    (the browser sends the cookie), gets a new access token, then calls
+    `GET /v1/me`.*

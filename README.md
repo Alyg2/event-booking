@@ -180,16 +180,17 @@ compiled JavaScript.
 | Method and path        | What it does                                                                                          |
 | ---------------------- | ----------------------------------------------------------------------------------------------------- |
 | `GET /v1/health`       | `200 { "db": "ok", "redis": "ok" \| "degraded" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down |
-| `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }`. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
-| `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }`. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
+| `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
+| `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
+| `POST /v1/auth/refresh` | Needs the refresh cookie. `200 { accessToken }` + a rotated cookie. `401 UNAUTHENTICATED` (and the cookie is cleared) if it is missing, unknown, expired or reused |
+| `POST /v1/auth/logout` | Revokes the refresh cookie's token and clears the cookie. Always `204` |
 | `GET /v1/me`           | Needs `Authorization: Bearer <accessToken>`. `200` user. `401 UNAUTHENTICATED` if the token is missing, invalid or expired |
 
 `user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
 8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
 8 characters to 72 bytes (bcrypt's limit); display names 1 to 50
 characters. Access tokens are HS256 JWTs that expire after 15 minutes; the
-web app keeps them in memory only, so for now a page reload logs you out
-(refresh tokens come next).
+web app keeps them in memory only.
 
 Try it with curl while `npm run dev -w api` is running:
 
@@ -204,3 +205,20 @@ Every error uses one format:
 ```json
 { "error": { "code": "SNAKE_CASE_CODE", "message": "Human readable" } }
 ```
+
+### Sessions (refresh tokens)
+
+- Sign-up and login also set a `refresh_token` cookie: `HttpOnly; Secure;
+  SameSite=Strict; Path=/v1/auth`, 7 days. It is an opaque random token;
+  the database stores only its SHA-256 hash.
+- Every `POST /v1/auth/refresh` rotates it: the old token is revoked and a
+  new one (same family) is set. A token rotated less than 10 seconds ago
+  still gets an access token, but no new cookie (two tabs refreshing at
+  once). Any later reuse of a revoked token revokes every token from that
+  login (theft detection), and that device has to log in again.
+- The web app calls refresh on page load to restore the session, and on a
+  401 it refreshes once and retries once. Concurrent 401s share one
+  refresh call. The **Log out** button calls `POST /v1/auth/logout`.
+- Browsers accept `Secure` cookies on `http://localhost` (Chrome, Firefox,
+  Edge), so local development works without HTTPS. Safari may not; use
+  another browser locally.

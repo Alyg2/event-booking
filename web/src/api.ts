@@ -4,8 +4,8 @@
 // The access token lives in this variable only: never localStorage or a
 // cookie readable by JavaScript. Any script on the page (e.g. injected by an
 // XSS bug) can read localStorage, and it survives forever; a variable
-// disappears when the tab closes. The price: a page reload forgets it, until
-// refresh tokens (issue 006) restore it.
+// disappears when the tab closes. A page reload forgets it; the app gets a
+// new one from the refresh cookie (see refreshAccessToken).
 let accessToken: string | null = null;
 
 export function setAccessToken(token: string | null): void {
@@ -36,22 +36,70 @@ function apiError(body: unknown): { code: string; message: string } | undefined 
   return typeof code === "string" && typeof message === "string" ? { code, message } : undefined;
 }
 
-export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
-  const { method = "GET", body, fetchFn = fetch } = options;
+// The refresh currently in progress, if any. Shared, so that when several
+// requests get a 401 at once (e.g. the page loads three things just after
+// the access token expired) they all wait for one refresh instead of each
+// starting their own. That's "single-flight".
+let refreshInFlight: Promise<boolean> | null = null;
+
+// Swap the HttpOnly refresh cookie for a new access token. true = we have a
+// fresh token now. The browser attaches the cookie itself (same origin); the
+// page never sees it.
+export function refreshAccessToken(fetchFn: typeof fetch = fetch): Promise<boolean> {
+  refreshInFlight ??= (async () => {
+    try {
+      const res = await fetchFn("/v1/auth/refresh", { method: "POST", credentials: "same-origin" });
+      const body: unknown = await res.json().catch(() => undefined);
+      const token =
+        res.ok && typeof body === "object" && body !== null && "accessToken" in body ? body.accessToken : null;
+      // Refused: the session is over (logged out, expired or revoked).
+      accessToken = typeof token === "string" ? token : null;
+      return accessToken !== null;
+    } catch {
+      // Network trouble says nothing about the session: keep what we have.
+      return false;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
+// One fetch with the current token. null = network error.
+async function send(path: string, method: string, body: unknown, fetchFn: typeof fetch): Promise<Response | null> {
   const headers = new Headers();
   if (body !== undefined) headers.set("Content-Type", "application/json");
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
-
-  let res: Response;
   try {
-    res = await fetchFn(path, {
+    return await fetchFn(path, {
       method,
       headers,
+      credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
-    return { ok: false, status: 0, code: "NETWORK_ERROR", message: "Cannot reach the API" };
+    return null;
   }
+}
+
+export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
+  const { method = "GET", body, fetchFn = fetch } = options;
+
+  const sentToken = accessToken;
+  let res = await send(path, method, body, fetchFn);
+
+  // A 401 on a call we made with a token usually means it expired (they last
+  // 15 minutes). Get a new one and try once more. Not for /v1/auth/*: a 401
+  // there is the real answer (e.g. wrong password), and refreshing from the
+  // refresh call would loop.
+  if (res?.status === 401 && sentToken !== null && !path.startsWith("/v1/auth/")) {
+    // If the token changed while this request was out, someone else already
+    // refreshed: just retry with the new one.
+    const haveNewToken = accessToken !== sentToken ? accessToken !== null : await refreshAccessToken(fetchFn);
+    if (haveNewToken) res = await send(path, method, body, fetchFn);
+  }
+
+  if (!res) return { ok: false, status: 0, code: "NETWORK_ERROR", message: "Cannot reach the API" };
 
   const parsed: unknown = res.status === 204 ? undefined : await res.json().catch(() => undefined);
   if (res.ok) return { ok: true, status: res.status, data: parsed as T };
