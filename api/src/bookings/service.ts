@@ -64,10 +64,22 @@ RETURNING version, total_seats - seats_booked AS seats_left`;
 // (issue 018) will publish after commit.
 type SeatTaken = { version: number; seatsLeft: number };
 
+// The Idempotency-Key of a booking request, and the fingerprint of the
+// request it came with (see idempotency.ts).
+export type IdempotencyKey = { key: string; requestHash: string };
+
+// What a booking request gets back: the HTTP status and body. For a repeat
+// of an earlier key, both are the ones stored the first time (replayed).
+export type BookResult = { status: number; booking: Booking; replayed: boolean };
+
+// Keys are honoured this long (PRD: 24 hours). Older rows count as new.
+export const IDEMPOTENCY_KEY_TTL_HOURS = 24;
+
 export type BookingsService = {
-  // Book one seat of eventId for userId. Throws AppError 404 EVENT_NOT_FOUND,
-  // 409 EVENT_CANCELLED / EVENT_STARTED / ALREADY_BOOKED / EVENT_FULL.
-  book(userId: number, eventId: number): Promise<Booking>;
+  // Book one seat of eventId for userId, at most once per idempotency key.
+  // Throws AppError 404 EVENT_NOT_FOUND, 409 EVENT_CANCELLED /
+  // EVENT_STARTED / ALREADY_BOOKED / EVENT_FULL, 422 IDEMPOTENCY_KEY_REUSED.
+  book(userId: number, eventId: number, idempotency: IdempotencyKey): Promise<BookResult>;
   // The booking if it exists AND belongs to userId; otherwise null.
   getOwn(userId: number, bookingId: number): Promise<Booking | null>;
 };
@@ -110,13 +122,75 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
     throw new Error(`booking event ${eventId} kept racing with other changes`);
   }
 
+  // Step 0 of a booking: claim the idempotency key. Returns null if the key
+  // is new (the caller goes on to book), or the stored result of the first
+  // request with this key.
+  async function claimKey(
+    client: pg.PoolClient,
+    userId: number,
+    { key, requestHash }: IdempotencyKey,
+  ): Promise<BookResult | null> {
+    // An expired key is treated as new: remove the old row so the INSERT
+    // below can take its place. Only this user's row for this key, so it is
+    // one primary-key lookup. (The nightly reset, issue 020, clears the rest.)
+    await client.query(
+      `DELETE FROM idempotency_keys
+       WHERE user_id = $1 AND key = $2 AND created_at <= now() - make_interval(hours => $3)`,
+      [userId, key, IDEMPOTENCY_KEY_TTL_HOURS],
+    );
+    // Insert first, as a lock. If another transaction has inserted the same
+    // (user_id, key) and not committed yet, Postgres makes this INSERT WAIT
+    // for it (the primary key's unique index can't decide yet). When that
+    // one commits we get the conflict (DO NOTHING, zero rows); if it rolls
+    // back, our row goes in and we book. So two copies of a request can
+    // never both book.
+    const inserted = await client.query(
+      `INSERT INTO idempotency_keys (user_id, key, request_hash) VALUES ($1, $2, $3)
+       ON CONFLICT (user_id, key) DO NOTHING
+       RETURNING key`,
+      [userId, key, requestHash],
+    );
+    if (inserted.rowCount === 1) return null;
+
+    // A repeat. The row is committed (we only see committed rows), so it
+    // holds the stored response.
+    const { rows } = await client.query<{
+      request_hash: string;
+      response_status: number | null;
+      response_body: Booking | null;
+    }>("SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE user_id = $1 AND key = $2", [
+      userId,
+      key,
+    ]);
+    const stored = rows[0];
+    if (!stored) throw new Error("idempotency key conflicted but the row is gone");
+    if (stored.request_hash !== requestHash) {
+      throw new AppError(
+        422,
+        "IDEMPOTENCY_KEY_REUSED",
+        "This Idempotency-Key was already used for a different request; use a new key",
+      );
+    }
+    if (stored.response_status === null || stored.response_body === null) {
+      throw new Error("committed idempotency key has no stored response");
+    }
+    return { status: stored.response_status, booking: stored.response_body, replayed: true };
+  }
+
   return {
-    async book(userId, eventId) {
+    async book(userId, eventId, idempotency) {
       // One transaction (PRD "Booking correctness"). If anything throws,
-      // everything rolls back: a failed booking INSERT gives the seat back.
-      const booking = await withTransaction(db, async (client) => {
-        // (issue 013) Step 0: insert the idempotency key here, first, so a
-        // concurrent repeat with the same key waits on it.
+      // everything rolls back: a failed booking INSERT gives the seat back,
+      // and the key row goes too, so a failed attempt stores nothing and a
+      // retry with the same key simply runs again.
+      const result = await withTransaction(db, async (client): Promise<BookResult> => {
+        // Step 0: the key first, so a concurrent repeat waits on it.
+        const replay = await claimKey(client, userId, idempotency);
+        // A repeat: answer as the first time, book nothing. Even if that
+        // booking has been cancelled since: the stored answer is the answer
+        // to THAT request.
+        if (replay) return replay;
+
         await takeSeat(client, userId, eventId);
 
         let inserted: pg.QueryResult<BookingRow>;
@@ -130,15 +204,23 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
         }
         const row = inserted.rows[0];
         if (!row) throw new Error("insert returned no row");
-        // (issue 013) Last step: store the 201 response on the key row here,
-        // still inside the transaction.
-        return toBooking(row);
+        const booking = toBooking(row);
+        // Last step: store the response on the key row, still inside the
+        // transaction, so the booking and its stored response commit
+        // together.
+        await client.query(
+          `UPDATE idempotency_keys SET response_status = 201, response_body = $3
+           WHERE user_id = $1 AND key = $2`,
+          [userId, idempotency.key, JSON.stringify(booking)],
+        );
+        return { status: 201, booking, replayed: false };
       });
       // Committed. AFTER COMMIT hooks go here: publish the live update
       // { eventId, version, seatsLeft } from takeSeat's result (issue 018).
       // Never before commit: a rolled-back booking must never be announced.
+      // Not for a replay either: it changed nothing.
       // (No list cache invalidation: bookings don't invalidate it, PRD.)
-      return booking;
+      return result;
     },
 
     async getOwn(userId, bookingId) {

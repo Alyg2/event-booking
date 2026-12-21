@@ -192,7 +192,7 @@ compiled JavaScript.
 | `POST /v1/events/:id/cancel` | Needs a token; organizer only. `200` the cancelled event (`status: "cancelled"`, `cancelledAt` set, `version` + 1). Idempotent: cancelling again is `200` with the same event and no new version. Bookings are untouched. `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event), `404 EVENT_NOT_FOUND`, `409 EVENT_STARTED` |
 | `PATCH /v1/events/:id` | Needs a token; organizer only. API only (no edit screen in v1). Body: any of `title`, `description`, `location`, `startsAt`, `totalSeats` (same limits as create; at least one; any other field is `400`). Only the fields sent change. `200` the updated event; `version` + 1 on every edit; `detailsChangedAt` is set only when `startsAt` or `location` really changes. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `404 EVENT_NOT_FOUND`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 SEATS_BELOW_BOOKED` (`totalSeats` lower than the seats already booked). Last write wins |
 | `GET /v1/me/events`    | Needs a token. Your events, cancelled and past ones included, newest start first (ties by id). Query `limit` (1 to 50, default 20), `cursor`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED` |
-| `POST /v1/events/:id/bookings` | Needs a token. Books one seat for you (no body; organizers may book their own events). `201` booking + `Location: /v1/bookings/:id`. `400 VALIDATION_FAILED` (bad id), `401 UNAUTHENTICATED`, `404 EVENT_NOT_FOUND`, `409 EVENT_FULL`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 ALREADY_BOOKED` (you already hold an active booking for it) |
+| `POST /v1/events/:id/bookings` | Needs a token and an `Idempotency-Key` header (see "Safe retries" below). Books one seat for you (no body; organizers may book their own events). `201` booking + `Location: /v1/bookings/:id`; a repeat of the same key returns the stored `201` and books nothing. `400 IDEMPOTENCY_KEY_REQUIRED` (header missing or empty), `400 VALIDATION_FAILED` (bad id, key over 255 characters or not visible ASCII, or a body with fields), `401 UNAUTHENTICATED`, `422 IDEMPOTENCY_KEY_REUSED` (same key, different request), `404 EVENT_NOT_FOUND`, `409 EVENT_FULL`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 ALREADY_BOOKED` (you already hold an active booking for it) |
 | `GET /v1/bookings/:id` | Needs a token; your own bookings only. `200` booking. `401 UNAUTHENTICATED`; `404 BOOKING_NOT_FOUND` for a booking that doesn't exist *or* isn't yours (never 403, so nobody can learn who booked what) |
 
 `user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
@@ -228,7 +228,8 @@ curl -s localhost:3000/v1/events/1
 curl -s localhost:3000/v1/me/events -H "Authorization: Bearer <accessToken>"
 curl -s -X PATCH localhost:3000/v1/events/1 -H "Authorization: Bearer <accessToken>" \
   -H 'Content-Type: application/json' -d '{"location":"The Green Room","totalSeats":60}'
-curl -si -X POST localhost:3000/v1/events/1/bookings -H "Authorization: Bearer <accessToken>"
+curl -si -X POST localhost:3000/v1/events/1/bookings -H "Authorization: Bearer <accessToken>" \
+  -H "Idempotency-Key: $(node -e 'console.log(crypto.randomUUID())')"
 curl -s localhost:3000/v1/bookings/1 -H "Authorization: Bearer <accessToken>"
 curl -s -X POST localhost:3000/v1/events/1/cancel -H "Authorization: Bearer <accessToken>"
 ```
@@ -256,6 +257,35 @@ row read; tests check it always equals the number of active bookings. The
 are compared with the database's clock (`now()`), never the server's. The
 proof is `api/src/bookings/concurrency.test.ts`: 25 users race for 5 seats
 through the real app and a 20-connection pool; exactly 5 win.
+
+### Safe retries (Idempotency-Key)
+
+A booking request can time out after the server booked the seat: the
+client can't tell "never arrived" from "booked, answer lost". So
+`POST /v1/events/:id/bookings` requires an `Idempotency-Key` header, a
+string the client makes up for each booking attempt (the web app uses
+`crypto.randomUUID()` per click) and sends again, unchanged, when it
+retries that attempt.
+
+- Keys are per user, up to 255 visible ASCII characters, kept 24 hours.
+- First time: the key row is inserted *first*, in the same transaction as
+  the booking, and the `201` response is stored on it before commit.
+- Repeat with the same key and request: the stored `201` (same body, same
+  `Location`), with no new booking, even if that booking was cancelled
+  since. Two copies arriving at once: the second waits on the first's key
+  row, then gets the same answer.
+- Same key with a different request (another event, or a different body):
+  `422 IDEMPOTENCY_KEY_REUSED`.
+- A failed attempt (e.g. `409 EVENT_FULL`) stores nothing: the whole
+  transaction, key row included, rolls back, so a retry simply runs again.
+- After 24 hours a key counts as new. The nightly demo reset clears them all.
+
+```bash
+KEY=$(node -e 'console.log(crypto.randomUUID())')
+curl -si -X POST localhost:3000/v1/events/1/bookings -H "Authorization: Bearer <accessToken>" -H "Idempotency-Key: $KEY"
+# Same command again: the same 201 and booking id, no second booking.
+curl -si -X POST localhost:3000/v1/events/1/bookings -H "Authorization: Bearer <accessToken>" -H "Idempotency-Key: $KEY"
+```
 
 ### Lists and pagination
 

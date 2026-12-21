@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestApp } from "../testing/app.js";
@@ -35,8 +36,10 @@ async function insertEvent(
   return rows[0]!.id;
 }
 
+// Each call is a new booking attempt, so each gets a fresh Idempotency-Key
+// (issue 013; replays are tested in idempotency-keys.test.ts).
 const book = (eventId: number | string, token: string | null = attendee.token) => {
-  const req = request(app).post(`/v1/events/${eventId}/bookings`);
+  const req = request(app).post(`/v1/events/${eventId}/bookings`).set("Idempotency-Key", randomUUID());
   return token === null ? req : req.set("Authorization", `Bearer ${token}`);
 };
 

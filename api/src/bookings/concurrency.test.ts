@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
 import { useTestApp } from "../testing/app.js";
@@ -24,8 +25,13 @@ async function insertEvent(totalSeats: number): Promise<number> {
   return rows[0]!.id;
 }
 
+// Each request is a separate attempt with its own Idempotency-Key; the
+// same key at the same moment is tested in idempotency-keys.test.ts.
 const book = (eventId: number, token: string) =>
-  request(app).post(`/v1/events/${eventId}/bookings`).set("Authorization", `Bearer ${token}`);
+  request(app)
+    .post(`/v1/events/${eventId}/bookings`)
+    .set("Authorization", `Bearer ${token}`)
+    .set("Idempotency-Key", randomUUID());
 
 async function seatsBooked(eventId: number): Promise<number> {
   const { rows } = await db.query<{ seats_booked: number }>("SELECT seats_booked FROM events WHERE id = $1", [eventId]);

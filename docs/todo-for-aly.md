@@ -237,3 +237,31 @@ Decisions to confirm:
 4. `useTestApp` gained a `poolMax` option (the concurrency test uses 20
    connections), and `createUser` was fixed to give each concurrent call
    its own email (it read the shared counter after an `await`).
+
+## 013 Idempotency keys
+
+Nothing for you to set up (migration `0005_create_idempotency_keys.sql` runs
+with `npm run migrate`). Decisions to confirm:
+
+1. **The booking POST still takes no body.** A body with any field is
+   `400 VALIDATION_FAILED` (not silently ignored). So "same key, different
+   body = 422" in practice means the same key reused for a *different
+   event*. The fingerprint is SHA-256 of `POST /v1/events/:id/bookings` +
+   the parsed body, so it would cover a field if one is added later. If
+   you'd rather accept and ignore a body, say so.
+2. **Key format: 1 to 255 visible ASCII characters** (no spaces).
+   Missing or empty = `400 IDEMPOTENCY_KEY_REQUIRED`; too long or invalid
+   characters = `400 VALIDATION_FAILED` (no new error code).
+3. **401 before 400**: the token is checked before the key, because keys
+   belong to a user.
+4. **A replay returns the stored 201 exactly**, even if the booking was
+   cancelled since (the issue's rule). There is no "this is a replay"
+   response header (Stripe sends `Idempotent-Replayed: true`); not in the
+   PRD, so not added. Easy to add if you want it for the demo.
+5. **Web retry rule**: a new key per click, but if the last click for the
+   same event ended in a network error or a 5xx (outcome unknown), the next
+   click reuses that key. There is no automatic retry loop.
+6. **Expired keys are only removed lazily** (when the same user reuses the
+   same key after 24 h) plus the nightly reset. Fine for the demo; a real
+   service would add a periodic `DELETE ... WHERE created_at < now() -
+   interval '24 hours'` (and an index on `created_at`).

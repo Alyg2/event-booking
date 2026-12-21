@@ -23,6 +23,9 @@ export type ApiResult<T> =
 type RequestOptions = {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
+  // Extra request headers, e.g. Idempotency-Key. Sent again unchanged if the
+  // request is retried after a token refresh.
+  headers?: Record<string, string>;
   // A parameter so tests can pass a fake fetch.
   fetchFn?: typeof fetch;
 };
@@ -66,8 +69,14 @@ export function refreshAccessToken(fetchFn: typeof fetch = fetch): Promise<boole
 }
 
 // One fetch with the current token. null = network error.
-async function send(path: string, method: string, body: unknown, fetchFn: typeof fetch): Promise<Response | null> {
-  const headers = new Headers();
+async function send(
+  path: string,
+  method: string,
+  body: unknown,
+  extraHeaders: Record<string, string>,
+  fetchFn: typeof fetch,
+): Promise<Response | null> {
+  const headers = new Headers(extraHeaders);
   if (body !== undefined) headers.set("Content-Type", "application/json");
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
   try {
@@ -83,10 +92,10 @@ async function send(path: string, method: string, body: unknown, fetchFn: typeof
 }
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
-  const { method = "GET", body, fetchFn = fetch } = options;
+  const { method = "GET", body, headers = {}, fetchFn = fetch } = options;
 
   const sentToken = accessToken;
-  let res = await send(path, method, body, fetchFn);
+  let res = await send(path, method, body, headers, fetchFn);
 
   // A 401 on a call we made with a token usually means it expired (they last
   // 15 minutes). Get a new one and try once more. Not for /v1/auth/*: a 401
@@ -96,7 +105,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     // If the token changed while this request was out, someone else already
     // refreshed: just retry with the new one.
     const haveNewToken = accessToken !== sentToken ? accessToken !== null : await refreshAccessToken(fetchFn);
-    if (haveNewToken) res = await send(path, method, body, fetchFn);
+    if (haveNewToken) res = await send(path, method, body, headers, fetchFn);
   }
 
   if (!res) return { ok: false, status: 0, code: "NETWORK_ERROR", message: "Cannot reach the API" };

@@ -179,6 +179,17 @@ describe("apiRequest on a 401", () => {
     expect(calls[2]?.authorization).toBe("Bearer new-token");
   });
 
+  it("resends extra headers (e.g. Idempotency-Key) unchanged on the retry", async () => {
+    setAccessToken("expired-token");
+    const { fetchFn, calls } = fakeApi();
+
+    await apiRequest("/v1/me", { headers: { "Idempotency-Key": "key-1" }, fetchFn });
+
+    expect(headersOf({ url: "", init: calls[0]?.init }).get("Idempotency-Key")).toBe("key-1");
+    expect(headersOf({ url: "", init: calls[2]?.init }).get("Idempotency-Key")).toBe("key-1");
+    expect(calls[2]?.authorization).toBe("Bearer new-token");
+  });
+
   it("makes exactly one refresh call for two simultaneous 401s", async () => {
     setAccessToken("expired-token");
     const { fetchFn, urls } = fakeApi();

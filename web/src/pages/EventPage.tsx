@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { User } from "../auth";
-import { bookEvent, isBookable, type Booking } from "../bookings";
+import { createBooker, isBookable, type Booking } from "../bookings";
 import { formatEventTime, getEvent, type PublicEvent } from "../events";
 import { Link } from "../Link";
 import { NotFoundPage } from "./NotFoundPage";
@@ -22,6 +22,9 @@ type BookingState =
 export function EventPage({ id, user }: { id: string; user: User | null }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [bookingState, setBookingState] = useState<BookingState>({ kind: "idle" });
+  // One booker per page: it remembers the Idempotency-Key of an attempt
+  // whose outcome is unknown, so clicking again after a network error resends the same key.
+  const [bookSeat] = useState(() => createBooker());
 
   useEffect(() => {
     // Ignore a late answer for an id we've already navigated away from.
@@ -49,7 +52,7 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
 
   async function handleBook() {
     setBookingState({ kind: "booking" });
-    const result = await bookEvent(event.id);
+    const result = await bookSeat(event.id);
     setBookingState(result.ok ? { kind: "booked", booking: result.data } : { kind: "failed", message: result.message });
     // Success or not, the seat count has probably changed (ours, or the
     // last seat went to someone else): show the server's current copy.

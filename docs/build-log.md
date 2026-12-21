@@ -1861,3 +1861,200 @@ substitute: read an entry, then answer its questions without looking.
     both spots.*
 14. Where does the live update (018) go, and why there? *After commit, in
     `book`; a rolled-back booking must never be announced.*
+
+## 013 Idempotency keys
+
+### What was built
+
+- `api/migrations/0005_create_idempotency_keys.sql`: the `idempotency_keys`
+  table: `user_id` (foreign key to users), `key`, `request_hash` (SHA-256
+  hex of the request), `response_status`, `response_body` (jsonb),
+  `created_at` (default `now()`). Primary key `(user_id, key)`, so keys are
+  per user. A named CHECK `idempotency_keys_key_length` keeps keys 1 to 255
+  characters (the API refuses longer ones first; the CHECK is the last line
+  of defence). The two response columns are nullable only because the row
+  is inserted before the booking exists; nobody else can see the row until
+  commit, and by then both are filled in.
+- `api/src/bookings/idempotency.ts`: two small pure functions.
+  - `parseIdempotencyKey(header)`: missing or empty = 400
+    `IDEMPOTENCY_KEY_REQUIRED`; over 255 characters or anything but visible
+    ASCII (`!` to `~`) = 400 `VALIDATION_FAILED`, with a message that names
+    the header but never echoes the value.
+  - `bookingFingerprint(eventId, body)`: SHA-256 of
+    `"POST /v1/events/<id>/bookings\n" + JSON.stringify(body)`. It takes the
+    zod-*parsed* body, whose keys come out in the schema's order, so the
+    same fields in a different order give the same hash.
+- `api/src/bookings/service.ts`: `book(userId, eventId, { key, requestHash })`
+  now returns `{ status, booking, replayed }`. Inside the one booking
+  transaction, a new first step, `claimKey`:
+  1. `DELETE` this user's row for this key if it is older than 24 hours
+     (`IDEMPOTENCY_KEY_TTL_HOURS`), so an expired key counts as new.
+  2. `INSERT ... ON CONFLICT (user_id, key) DO NOTHING RETURNING key`. One
+     row back = a new key: carry on and book. Zero rows = a repeat:
+     `SELECT` the stored row; different `request_hash` = 422
+     `IDEMPOTENCY_KEY_REUSED`; same = return the stored status and body
+     without booking.
+  Then the seat `UPDATE` and the booking `INSERT` as in 012, then a last
+  step: `UPDATE idempotency_keys SET response_status = 201, response_body
+  = <the booking>`, then commit. Any failure (404, 409) throws, the whole
+  transaction rolls back, and the key row goes with it.
+- `api/src/bookings/routes.ts`: after `requireAuth`, parses the header,
+  the event id, and the body with `z.strictObject({})` (no fields allowed;
+  no body at all counts as `{}`), computes the fingerprint and calls `book`.
+  The response status and `Location` come from the result, so a replay
+  gets the same `Location` as the original.
+- `web/src/api.ts`: `apiRequest` takes extra `headers`; they are resent
+  unchanged when the request is retried after a token refresh.
+- `web/src/bookings.ts`: `bookEvent(eventId, key)` sends the header.
+  `createBooker()` returns a `book(eventId)` function that makes a new key
+  (`crypto.randomUUID()`) per click, except when the previous click for the
+  same event had an unknown outcome (network error or 5xx): then it reuses
+  that key. `EventPage` holds one booker per page.
+- Tests: `bookings/idempotency-keys.test.ts` (18: table, header rules,
+  replay, replay after cancel, 422, failed attempt stores nothing, per-user
+  scope, 23 h vs 25 h, 10 concurrent copies, waiting on an uncommitted key
+  row that commits or rolls back), `bookings/idempotency.test.ts` (7),
+  `web/src/bookings.test.ts` (+5), `web/src/api.test.ts` (+1). The 012 tests
+  (`book.test.ts`, `concurrency.test.ts`) now send a fresh key per request.
+- README: the endpoint row, curl lines, and a "Safe retries" section.
+
+### Concepts, with examples
+
+- **Why retrying a POST is dangerous.** A concrete timeline:
+  - 12:00:00.000 Ann taps Book. The request leaves her phone.
+  - 12:00:00.200 The server books seat 37 and commits.
+  - 12:00:00.250 The answer is lost: the train enters a tunnel, or a
+    proxy's timeout fired just before the answer got back.
+  - 12:00:10.000 Her app sees "timed out". Did it book? It can't know.
+  - If it retries blindly, Ann may end up with two bookings (or a confusing
+    409 ALREADY_BOOKED). If it doesn't retry, she may have no booking.
+  GET, PUT and DELETE are *idempotent* by definition (doing them twice
+  leaves the same state as once). POST "create a booking" is not, unless we
+  make it so.
+- **Idempotency keys (the Stripe pattern).** The client picks a unique key
+  for each *attempt* and sends it as `Idempotency-Key`. Retries of the same
+  attempt send the same key. The server remembers "key K for user U was
+  answered with 201 {booking 37}" and, when K arrives again, answers the
+  same without doing the work again. Example: Ann's retry at 12:00:10 has
+  key `0b8e…`, the server finds it, and replies 201 with booking 37: one
+  booking, and the app now knows it worked.
+- **Store the key in the same transaction as the side effect.** The key
+  row and the booking commit together or not at all. If they were separate
+  (say, book, commit, then save the key), a crash in between leaves a
+  booking without its key, and the retry books again. Why Postgres and not
+  Redis here: Redis can't join a Postgres transaction, so "booking
+  committed but key not saved" (or the reverse) would be possible; and the
+  booking already needs Postgres, so this costs one extra row, no extra
+  system. Redis is fine for idempotency when the side effect itself isn't
+  in a database you can transact with.
+- **Insert first, as a lock.** The key row is the first thing the
+  transaction writes. Two copies of the same request at the same moment:
+  - Copy A: `INSERT (Ann, K)` succeeds (not committed yet), goes on to book.
+  - Copy B: `INSERT (Ann, K)` hits the primary key's unique index, finds
+    A's uncommitted row and **waits**: Postgres can't say yet whether it's
+    a conflict, because A might roll back.
+  - A commits. B's INSERT now sees a real conflict; `ON CONFLICT DO NOTHING`
+    returns zero rows; B reads A's stored 201 and returns it.
+  - If A had rolled back instead, B's INSERT would go through and B would
+    book. Either way exactly one booking. The test fires 10 copies at once
+    and checks one booking and ten identical 201s; two more tests hold an
+    uncommitted key row open by hand to show the wait, then commit or roll
+    back.
+  A "SELECT the key, then INSERT if missing" version would have the same
+  race as "SELECT seats, then UPDATE" in 012: both copies see "no key".
+- **Only store successes.** A failed attempt (409 EVENT_FULL) throws, so
+  the whole transaction rolls back, key row included. Nothing remembers the
+  failure; the retry with the same key runs for real and can succeed if a
+  seat has freed up. That is the PRD's rule ("failed attempts are simply
+  re-run"). Storing failures would freeze a temporary "full" forever (for
+  24 h) for that key.
+- **Request fingerprinting and 422.** The key says "same attempt"; the
+  fingerprint checks it really is the same request. Example: a buggy client
+  reuses key K for event 8 after using it for event 7. Without the check,
+  it would get event 7's booking back and believe it booked event 8. With
+  it: 422 `IDEMPOTENCY_KEY_REUSED`, "use a new key". 422 (not 400) because
+  the request is well formed; it just conflicts with what the key already
+  means.
+- **Per-user scoping.** The primary key is `(user_id, key)`. If Ben happens
+  to pick the same key as Ann (a fixed string in a script, say), he gets
+  his own booking, never Ann's stored response. Scoping by user also means
+  nobody can probe for other people's keys.
+- **TTL / expiry.** Keys are kept 24 hours: long enough for any realistic
+  retry, short enough that the table doesn't grow forever. "Expired" is
+  decided by the database clock (`created_at <= now() - 24 h`), and an
+  expired row is deleted right before the INSERT in the same transaction,
+  so the key starts fresh. Tests write `created_at` 23 and 25 hours in the
+  past instead of waiting. The nightly demo reset clears all rows.
+- **At-least-once delivery + idempotency = effectively once.** Networks can
+  give you at-most-once (never retry: may lose the booking) or
+  at-least-once (retry until you get an answer: may duplicate). Nobody can
+  give exactly-once delivery. But at-least-once delivery to an idempotent
+  receiver gives exactly-once *effect*: the client retries until it hears
+  back, and the server makes repeats harmless. Same idea as message queues
+  with deduplication.
+- **Client side: one key per attempt.** A new click is a new attempt, so a
+  new key (`crypto.randomUUID()`). A click after "Cannot reach the API" or
+  a 5xx is a retry of an attempt whose outcome is unknown, so it reuses the
+  key. After a definite answer (201, 409, ...) the next click gets a new
+  key. Reusing a key after a definite 409 would be harmless (failures
+  aren't stored) but pointless.
+
+### Interview lines
+
+- "Booking requires an Idempotency-Key. The key row is inserted first in
+  the same Postgres transaction as the booking, and the 201 is stored on it
+  before commit, so a booking never exists without its key."
+- "Concurrent duplicates serialize on the primary key: the second INSERT
+  waits on the first's uncommitted row, then hits ON CONFLICT and returns
+  the stored response. Exactly one booking; I test it with ten parallel
+  copies and with a hand-held open transaction."
+- "Only successes are stored. A 409 rolls back the key row too, so a retry
+  re-runs and can succeed."
+- "A reused key with a different request fingerprint is a 422, so a client
+  bug can't get another request's answer."
+- "Keys are scoped per user and expire after 24 hours, judged by the
+  database clock."
+- "I kept it in Postgres rather than Redis because the side effect is in
+  Postgres: one transaction covers both, so there's no window where one
+  exists without the other."
+- "At-least-once retries plus an idempotent server give exactly-once
+  effect."
+
+### Explain-back questions
+
+1. Why can't the client just retry a timed-out booking? *It may have
+   succeeded; a blind retry can book twice.*
+2. What does the server do with a repeat key? *Returns the stored status
+   and body (and the same Location), and books nothing.*
+3. Why insert the key first rather than last? *It acts as a lock: a
+   concurrent copy waits on the uncommitted row instead of booking too.*
+4. Two identical requests arrive together. Walk through it. *A inserts the
+   key; B's insert waits; A commits; B gets the conflict and returns A's
+   stored 201.*
+5. And if A fails with EVENT_FULL? *A rolls back, key row included; B's
+   insert proceeds and B runs the booking itself.*
+6. Why not store failures? *They are often temporary (a seat frees up);
+   the PRD says failed attempts simply re-run.*
+7. Same key, different event: what happens and why? *422
+   IDEMPOTENCY_KEY_REUSED: the fingerprint differs, and returning the other
+   booking would lie to the client.*
+8. Why is the primary key (user_id, key) and not just key? *Keys are per
+   user: two users may pick the same key, and neither should see the
+   other's response.*
+9. Why Postgres and not Redis for the keys? *Same transaction as the
+   booking, so they can't get out of step; Redis can't join it.*
+10. How is the 24-hour expiry tested? *By writing created_at 23 h and 25 h
+    in the past; no sleeping, no fake clock.*
+11. The booking was cancelled after the first request. What does a replay
+    return? *The original 201 (status active): the stored answer to that
+    request. The current state is a GET away.*
+12. Missing header vs bad header? *Missing or empty: 400
+    IDEMPOTENCY_KEY_REQUIRED. Too long or invalid characters: 400
+    VALIDATION_FAILED.*
+13. Why is the token checked before the key? *A key belongs to a user; we
+    need to know who's asking first. No token is 401.*
+14. When does the web app make a new key? *Every click, unless the last
+    click for the same event ended in a network error or 5xx; then it
+    reuses that key.*
+15. What is "effectively once"? *At-least-once delivery (retry until
+    answered) plus an idempotent server (repeats are harmless).*
