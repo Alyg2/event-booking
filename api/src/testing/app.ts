@@ -17,10 +17,14 @@ export const TEST_PASSWORD = "correct horse battery";
 
 // The shared setup for integration tests: a real app on the test database and
 // Redis database 1, with a logger that captures lines instead of printing.
-// Call it once at the top of a test file. It registers beforeEach (empty every
-// table, flush Redis, clear the logs, reset the clock) and afterAll (close the
-// connections).
-export function useTestApp() {
+// Call it once at the top of a test file (or of a describe block). It registers
+// beforeEach (empty every table, flush Redis, clear the logs, reset the clock)
+// and afterAll (close the connections).
+//
+// Options: trustProxyHops is passed to createApp (default 0). appRedis gives
+// the app a different Redis client than the one used for resets, e.g.
+// unavailableRedis() to test behaviour during a Redis outage.
+export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis } = {}) {
   const db = new pg.Pool({ connectionString: TEST_DATABASE_URL });
   const redis = new Redis(TEST_REDIS_URL);
   const logs: string[] = [];
@@ -34,10 +38,11 @@ export function useTestApp() {
   const app = createApp({
     logger,
     db,
-    redis,
+    redis: options.appRedis ?? redis,
     jwtSecret: TEST_JWT_SECRET,
     bcryptCost: TEST_BCRYPT_COST,
     now,
+    trustProxyHops: options.trustProxyHops,
   });
 
   beforeEach(async () => {
@@ -49,6 +54,7 @@ export function useTestApp() {
   afterAll(async () => {
     await db.end();
     redis.disconnect();
+    options.appRedis?.disconnect();
   });
 
   // Hash TEST_PASSWORD once and reuse it, so creating many users is fast.
@@ -56,7 +62,8 @@ export function useTestApp() {
   let counter = 0;
 
   // Insert a user straight into the database and sign a token for them,
-  // skipping the signup endpoint (and its bcrypt work and rate limits).
+  // skipping the signup endpoint (and its bcrypt work and its 5-an-hour
+  // per-IP rate limit).
   // Use it whenever a test needs "some logged-in user", e.g. 20 users for a
   // concurrency test. Emails are unique per call unless you pass one.
   async function createUser(

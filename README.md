@@ -222,3 +222,32 @@ Every error uses one format:
 - Browsers accept `Secure` cookies on `http://localhost` (Chrome, Firefox,
   Edge), so local development works without HTTPS. Safari may not; use
   another browser locally.
+
+### Rate limits
+
+Fixed windows counted in Redis (`api/src/rate-limit.ts`), so every API
+instance shares the same counters.
+
+| Endpoint                | Counted per                    | Limit         |
+| ----------------------- | ------------------------------ | ------------- |
+| `POST /v1/auth/login`   | client IP, every attempt       | 20 / minute   |
+| `POST /v1/auth/login`   | email, failed attempts only    | 5 / 15 minutes |
+| `POST /v1/auth/signup`  | client IP, every attempt       | 5 / hour      |
+| `POST /v1/auth/refresh` | client IP, every attempt       | 30 / minute   |
+
+- Over a limit: `429 RATE_LIMITED` with a `Retry-After` header (seconds
+  until the window ends). Windows are aligned to the clock (a 15-minute
+  window is :00 to :15, :15 to :30, ...).
+- A successful login clears that email's failure count. Accounts are
+  throttled, never locked: the count starts again at zero in the next window.
+- The client IP is `req.ip`, taken from `X-Forwarded-For` only as far as
+  `TRUST_PROXY_HOPS` proxies (Render: `1`; locally: `0`, header ignored).
+- If Redis is down the limits are skipped (fail open) and each limiter logs
+  `rate limiter failing open: redis unavailable` at most once a minute.
+- Hit a limit by hand: run this wrong-password login 6 times. The first 5
+  are `401`, the 6th is `429` (5 failures for one email).
+
+```sh
+curl -si -X POST localhost:3000/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"nobody@example.com","password":"wrong password"}' | head -1
+```

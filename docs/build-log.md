@@ -712,3 +712,224 @@ substitute: read an entry, then answer its questions without looking.
 15. How does the app know who you are after a reload? *It calls refresh
     (the browser sends the cookie), gets a new access token, then calls
     `GET /v1/me`.*
+
+---
+
+## 007 Rate limiter on auth
+
+### What was built
+
+- `api/src/rate-limit.ts`: the rate limiter, a deep module (small interface,
+  the Redis details hidden inside).
+  - `createLimiter(deps, { name, limit, windowSeconds })` returns
+    `{ hit(key), reset(key) }`. `hit` answers `{ allowed: true }` or
+    `{ allowed: false, retryAfterSeconds }`.
+  - How `hit` works: the window number is `floor(now / window)`, so for a
+    60 s window 12:00:00–12:00:59 is one number and 12:01:00 starts the
+    next. The Redis key is `rate:<name>:<key>:<window number>`, e.g.
+    `rate:login-ip:203.0.113.9:29440080`. One `MULTI` sends `INCR key` and
+    `EXPIRE key <window>` together. If the count is over the limit, the
+    answer is "no, retry in (window end − now) seconds", rounded up, at
+    least 1. The next window is a different key, which starts at 0.
+  - `deps` is `{ redis, logger, now }`. `now` is the app's injected clock
+    (the same one access tokens use), so tests jump to "15 minutes later"
+    with `setNow` instead of sleeping.
+  - Fail open: if the `MULTI` throws (Redis down, timed out), `hit` says
+    "allowed" and logs `rate limiter failing open: redis unavailable` with
+    the limiter's name, at most once a minute per limiter (it remembers when
+    it last warned, using the same clock).
+  - `rateLimit(deps, { name, key, limit, windowSeconds })` is the
+    middleware factory: one `hit(key(req))` per request; over the limit it
+    sets `Retry-After` and throws `429 RATE_LIMITED`, which the one error
+    handler turns into the standard error body.
+  - `rateLimited(res, seconds)`: sets the header and returns that error,
+    for the per-email check, which isn't a middleware.
+- `api/src/auth/routes.ts`: the four limits.
+  - Middleware on signup (`signup-ip`, 5 an hour), login (`login-ip`, 20 a
+    minute) and refresh (`refresh-ip`, 30 a minute), keyed by `req.ip`.
+  - Login per email (`login-email`, 5 failures per 15 minutes) lives inside
+    the handler: parse the body (the schema trims and lowercases the email),
+    `hit` the email's counter, refuse with 429 if over, then check the
+    password. Wrong password: the 401 is thrown and the hit stays counted.
+    Right password: `reset` the counter, then respond.
+  - The email key is `sha256(email)`, so Redis never stores addresses.
+- `api/src/app.ts`: passes `{ redis, logger, now }` to the auth router.
+- `api/src/index.ts`: the production Redis client gets
+  `enableOfflineQueue: false` (while disconnected, commands fail at once
+  instead of queueing until Redis comes back) and `commandTimeout: 1000`
+  (a connected but silent Redis fails after 1 s). Shutdown uses
+  `quit().catch(() => disconnect())`, because `quit` is refused during an
+  outage now. `/v1/health` is unaffected: it reads `redis.status`, it doesn't
+  send a command.
+- `api/src/testing/redis.ts`: `unavailableRedis()`, a client pointed at
+  port 1 (nothing listens) with the same no-queue setting and no
+  reconnecting: a Redis outage for tests.
+- `api/src/testing/app.ts`: `useTestApp({ trustProxyHops, appRedis })`
+  options, so a test can build the app behind "1 proxy", or with a dead
+  Redis while resets still use the real one.
+- `api/src/auth/logs-on-failure.test.ts`: used `new Redis({ lazyConnect:
+  true })`, which is localhost Redis **database 0**. Now that login and
+  signup send Redis commands, that would have written counters into your
+  development Redis, so it uses `unavailableRedis()`. Its "at least 2 log
+  lines" check now counts `error` lines only, because the new fail-open
+  warnings would otherwise satisfy it on their own (that keeps the test as
+  strict as before).
+- Tests: `rate-limit.test.ts` (11: limit and Retry-After, next window,
+  separate keys and names, TTL set, 10 concurrent hits with limit 3 = exactly
+  3 allowed, reset, Retry-After ≥ 1, fail open, warning throttle, middleware
+  429 and fail open) and `auth/rate-limits.test.ts` (13: each limit, its
+  Retry-After and its next window; email normalisation; per-email
+  independence; successes don't count; success resets; 15 simultaneous
+  wrong passwords = 5 × 401 and 10 × 429; X-Forwarded-For with 1 hop and 0
+  hops; everything still works with Redis down, one warning per limiter).
+  No existing test went over a limit (the most any test does from one IP is
+  4 sign-ups), so none had to change for that reason.
+
+### Concepts, with examples
+
+- **Rate limiting algorithms.**
+  - *Fixed window* (what we use): one counter per clock window. Login per
+    IP: 20 allowed between 12:00:00 and 12:00:59, the counter for 12:01
+    starts at 0. One `INCR` per request, one small key per client. Cheap
+    and easy to explain.
+  - *Sliding window* (log or counter): looks at "the last 60 seconds" from
+    now, e.g. keeps a sorted set of request times and counts those newer
+    than now − 60 s. Smoother, but more memory (a log stores every
+    request) or an approximation (weighting the previous window's count).
+  - *Token bucket*: a bucket holds up to N tokens, refilled at a steady
+    rate (e.g. 20 per minute = one every 3 s); each request takes one.
+    Allows a short burst up to N, then a steady rate. Needs "read tokens,
+    refill by elapsed time, take one" to be atomic, so in Redis it's a Lua
+    script. The design doc's 100x upgrade.
+- **The 2x boundary burst.** Fixed windows reset all at once. An attacker
+  sends 20 logins at 12:00:59 (end of window A) and 20 more at 12:01:00
+  (start of window B): 40 attempts in 2 seconds, twice the "20 a minute".
+  Accepted here: 40 bcrypt guesses is still nothing for an attacker, and
+  the per-email limit caps guesses at one account at 10 in a window
+  boundary. A sliding window or token bucket removes it.
+- **Atomic INCR + EXPIRE.** Two separate commands can be split: the server
+  crashes, or the connection drops, after `INCR` and before `EXPIRE`. Then
+  the counter has no TTL and stays in Redis forever. In designs that rely
+  on the TTL to end the window (key `rate:login-email:<hash>` with no
+  window number), that is a permanent lockout of that account. `MULTI`/
+  `EXEC` makes Redis run both or neither, and no other client's command
+  lands in between. (`INCR` alone is atomic: 10 simultaneous hits get
+  1..10, never two 3s; tested.) Our keys also carry the window number, so
+  even a missing TTL couldn't lock anyone out; it would only waste a few
+  bytes. Belt and braces.
+- **Why Redis, not a counter in memory.** With two API instances behind a
+  load balancer (issue 022), an in-memory counter gives each instance its
+  own 20, so an attacker gets 40 a minute, and a restart resets it. Redis is
+  one shared counter all instances `INCR`. It's also fast (in-memory) and
+  has TTLs built in, so old windows clean themselves up.
+- **Fail open vs fail closed.** When Redis is down we must pick: allow every
+  request (open) or refuse every rate-limited request (closed). Closed means
+  "Redis down = nobody can log in", and an attacker who can overload Redis
+  can take login down. Open means limits are off during the outage. We chose
+  open: the per-IP and per-email limits stop brute force against one account
+  but barely slow distributed credential stuffing anyway (see below), so
+  failing open changes the risk little. The accepted risk: during an outage
+  one IP can make the server do ~100 ms of bcrypt work per request without
+  limit. The once-a-minute warning makes the outage visible without
+  flooding the logs (1,000 requests a minute = 1 line, not 1,000).
+- **Failing fast (no offline queue).** ioredis by default *queues* commands
+  while disconnected and sends them after reconnecting. During an outage,
+  every login would wait for Redis to come back, so "fail open" would really
+  be "hang". `enableOfflineQueue: false` makes those commands fail at once,
+  and `commandTimeout: 1000` covers the other case: the socket looks fine
+  but Redis never answers.
+- **Throttling vs locking accounts.** Locking ("5 wrong passwords and the
+  account is locked until support unlocks it") is a denial-of-service tool:
+  anyone who knows your email can lock you out by typing 5 wrong passwords,
+  forever, on purpose. Throttling only says "not now, try again in N
+  seconds", and the window always ends. Our per-email limit is a throttle:
+  someone can still annoy a user for up to 15 minutes, but never lock them.
+- **Brute force vs credential stuffing.** Brute force: many passwords
+  against one account (`aly@example.com` with `123456`, `password`, ...).
+  The per-email limit stops it: 5 guesses per 15 minutes from any number
+  of IPs is 480 a day, hopeless against a decent password. Credential
+  stuffing: one leaked email + password pair per account, against many
+  accounts, from many IPs (a botnet). Each account sees one attempt, each
+  IP a few, so neither limit triggers. The defences there are MFA,
+  checking passwords against breach lists, and bot detection, out of scope
+  for v1.
+- **Successful logins don't count; a success resets.** The real user
+  mistyping twice shouldn't use up their own allowance; and once someone
+  has proven they know the password there is nothing left to guess, so the
+  failure count is cleared. We count *before* checking the password and
+  refund on success, rather than "check if under 5, then count after a
+  failure": with check-then-count, 100 guesses sent at the same instant all
+  read "0 failures so far" and all reach bcrypt. Count-first means the
+  atomic `INCR` hands out 1..100 and only 1..5 get through (tested with 15).
+- **X-Forwarded-For and trust proxy hops.** Behind Render's proxy, every
+  request's socket address is the proxy's, so per-IP limits would lump
+  all users together. The proxy appends the real client address to
+  `X-Forwarded-For`. But the client can send its own header first:
+  `X-Forwarded-For: 6.6.6.6`, and the proxy appends, giving
+  `6.6.6.6, 203.0.113.9`. Only the rightmost entry was written by our
+  proxy. `trust proxy = 1` tells Express to take exactly one entry from
+  the right (`203.0.113.9`). `true` would take the leftmost, `6.6.6.6`,
+  which the attacker chooses, so they could pick a new IP per request and
+  never hit a limit. Locally there is no proxy, so 0: the header is ignored
+  entirely (tested: changing it doesn't reset the limit).
+- **Retry-After.** The HTTP header that tells a 429'd client how long to
+  wait, in seconds: `Retry-After: 45`. Well-behaved clients (and our UI's
+  message) can back off instead of hammering. We compute it as seconds until
+  the window ends, rounded up, never 0 (an instant retry would still be in
+  this window).
+
+### Interview lines
+
+- "Rate limiting is a fixed window in Redis: INCR and EXPIRE in one MULTI,
+  keyed by limiter, client and window number, so every instance shares one
+  counter and old windows expire on their own."
+- "I know fixed windows allow a 2x burst at the boundary; at 20 logins a
+  minute that's acceptable, and a token bucket in a Lua script is the
+  upgrade."
+- "The per-email limit counts failed logins and resets on success. It
+  counts before the password check so a parallel burst can't race past it,
+  and it throttles rather than locks, so it can't be used to lock someone
+  out."
+- "It fails open: Redis being down shouldn't take login down. The client
+  doesn't queue commands while disconnected, so requests don't hang, and the
+  warning is throttled to once a minute."
+- "Client IPs come from trust proxy set to the exact number of proxies, so
+  X-Forwarded-For can't be spoofed to dodge per-IP limits."
+- "Per-IP and per-email limits stop brute force, not credential stuffing;
+  that needs MFA and breached-password checks."
+
+### Explain-back questions
+
+1. What is in a rate-limit Redis key, and why the window number? *Limiter
+   name, client key, window number; a new window is a new key, so the count
+   restarts without deleting anything.*
+2. Why send INCR and EXPIRE in one MULTI? *So there is never a counter
+   without a TTL, even if something fails between them.*
+3. What is the 2x boundary burst? *20 at 12:00:59 plus 20 at 12:01:00: 40
+   in two seconds, because both windows allow 20.*
+4. Name two other algorithms and what they fix. *Sliding window (no
+   boundary burst), token bucket (bursts up to N, then a steady rate).*
+5. Why are the counters in Redis and not in memory? *All instances share
+   them, and they survive a restart.*
+6. Redis is down. What happens to a login? *It's allowed (fail open); a
+   warning is logged at most once a minute per limiter.*
+7. Why `enableOfflineQueue: false`? *Otherwise ioredis queues the command
+   and the request waits until Redis is back.*
+8. Why not lock an account after 5 failures? *Anyone could lock any user
+   out on purpose; a throttle ends with the window.*
+9. Why does the per-email limit count before checking the password? *So
+   simultaneous guesses can't all pass a "fewer than 5?" check; the atomic
+   INCR lets only 5 through.*
+10. What does a successful login do to the failure count? *Clears it.*
+11. Brute force vs credential stuffing: which do our limits stop? *Brute
+    force on one account; credential stuffing (one try per account, many
+    IPs) mostly gets through.*
+12. Why must trust proxy never be `true`? *It takes the leftmost
+    X-Forwarded-For entry, which the client controls, so anyone could fake
+    a new IP per request.*
+13. With `TRUST_PROXY_HOPS=1` and `X-Forwarded-For: 6.6.6.6, 203.0.113.9`,
+    what is `req.ip`? *203.0.113.9, the entry Render's proxy added.*
+14. What does Retry-After say, and why at least 1? *Seconds until the window
+    ends; 0 would invite a retry that still lands in this window.*
+15. How do the tests check "15 minutes later" without waiting? *The limiter
+    uses the app's injected clock; `setNow` moves it to the next window.*

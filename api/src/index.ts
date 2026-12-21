@@ -29,7 +29,16 @@ const db = new pg.Pool({
 // listener that error would crash the whole process; the pool replaces it.
 db.on("error", (err) => logger.error("postgres pool error", { err }));
 
-const redis = new Redis(config.REDIS_URL);
+const redis = new Redis(config.REDIS_URL, {
+  // While disconnected, ioredis normally queues commands and sends them once
+  // it reconnects, so a request would wait for as long as Redis is down.
+  // Reject them at once instead: the rate limiter (and later the cache) then
+  // fail open straight away.
+  enableOfflineQueue: false,
+  // Connected but no answer (a hung server, a dropped network path): give up
+  // after 1 s rather than hang the request.
+  commandTimeout: 1_000,
+});
 // ioredis reconnects by itself; log errors instead of letting them go unhandled.
 redis.on("error", (err) => logger.warn("redis error", { err }));
 
@@ -68,7 +77,9 @@ async function shutdown(signal: string): Promise<void> {
 
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await db.end();
-  await redis.quit();
+  // quit() is refused while Redis is unreachable (no offline queue), so
+  // fall back to just closing the socket.
+  await redis.quit().catch(() => redis.disconnect());
   logger.info("shutdown complete");
 }
 

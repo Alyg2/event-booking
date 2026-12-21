@@ -109,3 +109,26 @@ Nothing needs your accounts. Decisions to confirm:
    logged in), click Log out, reload (logged out). In DevTools →
    Application → Cookies you should see `refresh_token` with HttpOnly,
    Secure, SameSite Strict and Path `/v1/auth`.
+
+## 007 Rate limiter on auth
+
+Nothing needs your accounts. Decisions to confirm:
+
+1. **A successful login resets the email's failure count.** 4 wrong
+   passwords, then the right one, and the counter is back at 0. The
+   alternative (successes just don't add to it) means the real user could
+   log in, then mistype twice and be throttled for the rest of the window.
+   The cost: an attacker guessing *your* password gets 5 fresh guesses each
+   time you log in yourself, which at most a few times a window is noise.
+2. **Count first, refund on success.** The per-email attempt is counted
+   before bcrypt runs, so simultaneous guesses can't race past the limit.
+3. **Anyone can throttle one email for up to 15 minutes** by sending 5 wrong
+   passwords for it. That's the accepted cost of a per-email limit
+   (throttle, not lock): it ends with the window and the user can use
+   another device's existing session meanwhile. No change needed unless you
+   disagree.
+4. **Try it by hand** (`npm run dev`): log in with a wrong password 6 times;
+   the 6th says "Too many requests, try again later". Then
+   `docker compose stop redis`, try again: you get 401s (fail open) and one
+   `rate limiter failing open` warning per minute in the API log.
+   `docker compose start redis` afterwards.

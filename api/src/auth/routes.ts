@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import express from "express";
+import { createLimiter, rateLimit, rateLimited, type RateLimitDeps } from "../rate-limit.js";
 import { parse } from "../validation.js";
 import { AppError } from "../errors.js";
 import { clearRefreshCookie, readCookie, REFRESH_COOKIE, setRefreshCookie } from "./cookies.js";
@@ -15,22 +17,52 @@ function sendAuthResult(res: express.Response, status: number, { refreshToken, .
   res.status(status).json(body);
 }
 
-export function authRouter(auth: AuthService): express.Router {
+// The client's IP, as Express worked it out with "trust proxy" (see app.ts).
+const clientIp = (req: express.Request) => req.ip ?? "unknown";
+
+// The rate-limit key for an email: its SHA-256, so Redis never holds email
+// addresses. The schema has already trimmed and lowercased it, so
+// "Sam@Example.com " and "sam@example.com" share one counter.
+const emailKey = (email: string) => createHash("sha256").update(email).digest("hex");
+
+export function authRouter(auth: AuthService, limits: RateLimitDeps): express.Router {
   const router = express.Router();
 
+  // Rate limits from the PRD. Per IP, every request counts (even a 400).
+  const signupPerIp = rateLimit(limits, { name: "signup-ip", limit: 5, windowSeconds: 60 * 60, key: clientIp });
+  const loginPerIp = rateLimit(limits, { name: "login-ip", limit: 20, windowSeconds: 60, key: clientIp });
+  const refreshPerIp = rateLimit(limits, { name: "refresh-ip", limit: 30, windowSeconds: 60, key: clientIp });
+  // Failed logins per account, whichever IPs they come from.
+  const loginFailuresPerEmail = createLimiter(limits, { name: "login-email", limit: 5, windowSeconds: 15 * 60 });
+
   // Sign-up logs you in: it returns an access token straight away.
-  router.post("/auth/signup", async (req, res) => {
+  router.post("/auth/signup", signupPerIp, async (req, res) => {
     const result = await auth.signUp(parse(signupSchema, req.body));
     sendAuthResult(res.location("/v1/me"), 201, result);
   });
 
-  router.post("/auth/login", async (req, res) => {
-    sendAuthResult(res, 200, await auth.logIn(parse(loginSchema, req.body)));
+  router.post("/auth/login", loginPerIp, async (req, res) => {
+    const input = parse(loginSchema, req.body);
+    const key = emailKey(input.email);
+
+    // Count the attempt *before* checking the password, so 100 simultaneous
+    // guesses can't all slip past a "fewer than 5 so far?" check: the counter
+    // is incremented atomically and only the first 5 get through. Refused
+    // attempts never reach bcrypt, and a 429 says nothing about the password.
+    const attempt = await loginFailuresPerEmail.hit(key);
+    if (!attempt.allowed) throw rateLimited(res, attempt.retryAfterSeconds);
+
+    // A wrong password throws 401 here and the attempt stays counted.
+    const result = await auth.logIn(input);
+    // It was the right password, so this attempt wasn't a failure: clear the
+    // count. Someone who knows the password has nothing left to guess.
+    await loginFailuresPerEmail.reset(key);
+    sendAuthResult(res, 200, result);
   });
 
   // No access token needed: the refresh cookie is the credential. It is only
   // sent here (Path=/v1/auth) and never by another site (SameSite=Strict).
-  router.post("/auth/refresh", async (req, res) => {
+  router.post("/auth/refresh", refreshPerIp, async (req, res) => {
     const result = await auth.refresh(readCookie(req.headers.cookie, REFRESH_COOKIE));
     if (!result) {
       // The cookie is useless now; tell the browser to drop it.
