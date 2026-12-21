@@ -3,7 +3,7 @@ import { requireAuth, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
 import { AppError } from "../errors.js";
 import { parse } from "../validation.js";
-import { createEventSchema, eventIdSchema } from "./schemas.js";
+import { createEventSchema, eventIdSchema, listEventsQuerySchema } from "./schemas.js";
 import type { EventsService } from "./service.js";
 
 const eventNotFound = () => new AppError(404, "EVENT_NOT_FOUND", "Event not found");
@@ -27,6 +27,12 @@ export function eventsRouter({
     const event = await events.create(userIdOf(req), input);
     // 201 Created + Location: where the new resource lives.
     res.status(201).location(`/v1/events/${event.id}`).json(event);
+  });
+
+  // Public: the event list, upcoming by default, one page at a time.
+  // 200 { data, nextCursor }; 400 VALIDATION_FAILED or INVALID_CURSOR.
+  router.get("/events", async (req, res) => {
+    res.json(await events.listPublic(parse(listEventsQuerySchema, req.query)));
   });
 
   // Public: no token needed.

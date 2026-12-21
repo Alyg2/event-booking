@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createEventSchema, eventIdSchema } from "./schemas.js";
+import { createEventSchema, cursorKeySchema, eventIdSchema, listEventsQuerySchema } from "./schemas.js";
 
 const now = new Date("2026-12-21T12:00:00Z");
 const schema = createEventSchema(() => now);
@@ -82,6 +82,73 @@ describe("eventIdSchema", () => {
   it("rejects anything else, including numbers too big for the id column", () => {
     for (const id of ["0", "-1", "01", "1.5", "1e3", " 1", "0x10", "abc", "", "2147483648", "99999999999999999999"]) {
       expect(eventIdSchema.safeParse(id).success).toBe(false);
+    }
+  });
+});
+
+describe("listEventsQuerySchema", () => {
+  it("defaults to 20 items, no cursor and no range (upcoming)", () => {
+    expect(listEventsQuerySchema.parse({})).toEqual({ limit: 20 });
+  });
+
+  it("accepts limit, cursor and from / to instants with Z or an offset", () => {
+    expect(
+      listEventsQuerySchema.parse({
+        limit: "5",
+        cursor: "abc",
+        from: "2030-01-01T00:00:00+01:00",
+        to: "2030-02-01T00:00:00Z",
+      }),
+    ).toEqual({ limit: 5, cursor: "abc", from: "2030-01-01T00:00:00+01:00", to: "2030-02-01T00:00:00Z" });
+    expect(listEventsQuerySchema.safeParse({ from: "2030-01-01T00:00:00Z" }).success).toBe(true);
+    expect(listEventsQuerySchema.safeParse({ to: "2030-01-01T00:00:00.123456-05:00" }).success).toBe(true);
+  });
+
+  it("refuses from / to without a timezone, or not a date-time at all", () => {
+    for (const value of ["2030-01-01T00:00:00", "2030-01-01", "tomorrow", ""]) {
+      expect(listEventsQuerySchema.safeParse({ from: value }).success, value).toBe(false);
+      expect(listEventsQuerySchema.safeParse({ to: value }).success, value).toBe(false);
+    }
+  });
+
+  it("requires from to be before to, comparing instants, not strings", () => {
+    expect(listEventsQuerySchema.safeParse({ from: "2030-01-02T00:00:00Z", to: "2030-01-01T00:00:00Z" }).success).toBe(
+      false,
+    );
+    expect(listEventsQuerySchema.safeParse({ from: "2030-01-01T00:00:00Z", to: "2030-01-01T00:00:00Z" }).success).toBe(
+      false,
+    );
+    // 01:00+01:00 is midnight UTC: the same instant, so not before.
+    expect(
+      listEventsQuerySchema.safeParse({ from: "2030-01-01T01:00:00+01:00", to: "2030-01-01T00:00:00Z" }).success,
+    ).toBe(false);
+  });
+
+  it("refuses a limit over 50 and repeated parameters", () => {
+    expect(listEventsQuerySchema.safeParse({ limit: "51" }).success).toBe(false);
+    expect(listEventsQuerySchema.safeParse({ cursor: ["a", "b"] }).success).toBe(false);
+  });
+
+  it("drops unknown parameters", () => {
+    expect(listEventsQuerySchema.parse({ sort: "title" })).toEqual({ limit: 20 });
+  });
+});
+
+describe("cursorKeySchema", () => {
+  it("accepts the key the list query writes: a UTC instant with microseconds and an id", () => {
+    expect(cursorKeySchema.safeParse({ startsAt: "2030-01-01T19:00:00.123456Z", id: 1 }).success).toBe(true);
+  });
+
+  it("refuses keys Postgres would choke on, so a forged cursor is a 400, never a 500", () => {
+    for (const key of [
+      { startsAt: "2030-02-30T19:00:00.000000Z", id: 1 },
+      { startsAt: "2030-01-01 19:00:00", id: 1 },
+      { startsAt: "0000-01-01T00:00:00.000000Z", id: 1 },
+      { startsAt: "2030-01-01T19:00:00.000000Z", id: 0 },
+      { startsAt: "2030-01-01T19:00:00.000000Z", id: 2147483648 },
+      { startsAt: "2030-01-01T19:00:00.000000Z", id: 1.5 },
+    ]) {
+      expect(cursorKeySchema.safeParse(key).success, JSON.stringify(key)).toBe(false);
     }
   });
 });

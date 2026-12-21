@@ -30,6 +30,25 @@ export function getEvent(id: string, fetchFn?: typeof fetch): Promise<ApiResult<
   return apiRequest<PublicEvent>(`/v1/events/${encodeURIComponent(id)}`, { fetchFn });
 }
 
+// One page of a list endpoint. nextCursor null = this was the last page.
+export type ListPage<T> = { data: T[]; nextCursor: string | null };
+
+// GET /v1/events: upcoming events, soonest first. null = the first page;
+// otherwise the nextCursor of the page before.
+export function listEvents(cursor: string | null, fetchFn?: typeof fetch): Promise<ApiResult<ListPage<PublicEvent>>> {
+  const query = cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
+  return apiRequest<ListPage<PublicEvent>>(`/v1/events${query}`, { fetchFn });
+}
+
+// "Load more": put the next page after the events already shown. The API's
+// cursor already prevents repeats; this is a belt-and-braces guard (e.g. a
+// double click that appends the same page twice), so an event is never
+// shown twice and React never sees two rows with the same key.
+export function appendPage<T extends { id: number }>(shown: T[], next: T[]): T[] {
+  const seen = new Set(shown.map((item) => item.id));
+  return [...shown, ...next.filter((item) => !seen.has(item.id))];
+}
+
 export function createEvent(input: CreateEventInput, fetchFn?: typeof fetch): Promise<ApiResult<PublicEvent>> {
   return apiRequest<PublicEvent>("/v1/events", { method: "POST", body: input, fetchFn });
 }

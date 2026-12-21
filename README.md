@@ -64,9 +64,10 @@ You need **Node.js 22+** and **Docker** (Docker Desktop on Windows/macOS).
    npm run dev -w web
    ```
 
-6. Open http://localhost:5173. The home page shows the API's health, e.g.
-   "API is up. Database: ok. Redis: ok." Click **Log in** to sign up or log
-   in; the header then shows your display name.
+6. Open http://localhost:5173. The home page lists upcoming events (with
+   **Load more**) and, at the bottom, the API's health, e.g. "API is up.
+   Database: ok. Redis: ok." Click **Log in** to sign up or log in; the
+   header then shows your display name.
 
 In development the page is served by Vite on port 5173, and Vite forwards
 every `/v1/*` request to the API on port 3000, so the browser talks to one
@@ -186,6 +187,7 @@ compiled JavaScript.
 | `POST /v1/auth/logout` | Revokes the refresh cookie's token and clears the cookie. Always `204` |
 | `GET /v1/me`           | Needs `Authorization: Bearer <accessToken>`. `200` user. `401 UNAUTHENTICATED` if the token is missing, invalid or expired |
 | `POST /v1/events`      | Needs a token. Body `{ title, description?, location, startsAt, totalSeats }`. `201` event + `Location: /v1/events/:id`. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED` |
+| `GET /v1/events`       | Public. Query `limit` (1–50, default 20), `cursor`, `from`, `to`. `200 { data, nextCursor }`, events ordered by start time. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR` |
 | `GET /v1/events/:id`   | Public. `200` event. `404 EVENT_NOT_FOUND`; `400 VALIDATION_FAILED` if the id isn't a positive whole number in range |
 
 `user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
@@ -216,6 +218,35 @@ curl -si -X POST localhost:3000/v1/events -H "Authorization: Bearer <accessToken
   -d '{"title":"Jazz night","location":"The Blue Room","startsAt":"2027-01-15T19:30:00+01:00","totalSeats":40}'
 curl -s localhost:3000/v1/events/1
 ```
+
+### Lists and pagination
+
+`GET /v1/events` lists events soonest first (ties broken by id), one page
+at a time:
+
+```sh
+curl -s 'localhost:3000/v1/events?limit=2'
+# { "data": [ ...2 events... ], "nextCursor": "eyJzY29wZSI6..." }
+curl -s 'localhost:3000/v1/events?limit=2&cursor=eyJzY29wZSI6...'
+# the next 2; "nextCursor": null on the last page
+```
+
+- **Cursor (keyset) pagination.** `nextCursor` is an opaque string: send
+  it back unchanged as `?cursor=` with the same filter. Don't build or read
+  it; its contents may change. A cursor that is malformed, or that came
+  from a different filter, is `400 INVALID_CURSOR`.
+- Pages don't shift when events are added: the next page starts *after*
+  the last event you saw, not "after N rows", so there are no duplicates
+  or gaps.
+- `limit` is 1 to 50 (default 20); more than 50 is a 400. There is no
+  total count.
+- **Filters.** By default only upcoming events (`starts_at` after the
+  database's current time). Give `from` and/or `to` (ISO 8601 with `Z` or
+  an offset, e.g. `2027-03-01T00:00:00+01:00`) to list a range instead:
+  `from` is inclusive, `to` is exclusive, either may be left out, and the
+  range replaces the upcoming default (so it can include past events).
+  `from` must be before `to`. Cancelled events are included, with
+  `status: "cancelled"`.
 
 Every error uses one format:
 

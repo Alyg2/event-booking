@@ -153,3 +153,28 @@ Nothing needs your accounts. Decisions to confirm:
    `docker compose exec postgres psql -U event_booking event_booking -c "UPDATE events SET status='cancelled', cancelled_at=now() WHERE id=1"`
    (a by-hand change to *data* for a demo; schema changes still only go
    through migrations).
+
+## 009 Public event list
+
+Nothing only you can do. Decisions to confirm:
+
+1. **How `from` / `to` combine with "upcoming".** With neither, the list is
+   upcoming events (`starts_at > now()`, the database's clock). If either
+   is given, the range *replaces* upcoming: `from` is inclusive, `to` is
+   exclusive, and either can be left open, so `?to=2027-01-01T00:00:00Z`
+   alone also returns past events. `from` must be before `to` (else 400).
+   The alternative was "upcoming AND the range"; say if you prefer it.
+2. **Cursor scope check.** A cursor carries the filter that made it
+   (`["events", from, to]`); using it with another filter is 400
+   `INVALID_CURSOR` (PRD: "a cursor is valid only for the list and filter
+   that produced it"). `from` is compared as the exact string sent, so the
+   same instant written two ways (`...+01:00` vs `...Z`) counts as a
+   different filter. Clients just echo the cursor with the same query, so
+   this shouldn't matter in practice.
+3. **Health line kept on the home page.** The event list replaced the
+   placeholder, but "API is up. Database: ok. Redis: ok." stays at the
+   bottom, because step 8 of the 004 checklist above uses it.
+
+To try it locally (with `npm run dev -w api` running):
+`curl -s 'localhost:3000/v1/events?limit=2'`, then repeat with
+`&cursor=<nextCursor>`.

@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { createEvent, formatEventTime, getEvent, localInputToIso } from "./events";
+import {
+  appendPage,
+  createEvent,
+  formatEventTime,
+  getEvent,
+  listEvents,
+  localInputToIso,
+  type PublicEvent,
+} from "./events";
 
 describe("localInputToIso", () => {
   it("reads a datetime-local value as the viewer's local time and returns a UTC instant", () => {
@@ -65,5 +73,56 @@ describe("event API calls", () => {
     expect(calls[0]?.init?.method).toBe("POST");
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual(input);
     expect(result).toEqual({ ok: true, status: 201, data: { id: 7 } });
+  });
+});
+
+describe("listEvents", () => {
+  function recordingFetch() {
+    const urls: string[] = [];
+    const fetchFn: typeof fetch = async (input) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ data: [], nextCursor: null }), { status: 200 });
+    };
+    return { urls, fetchFn };
+  }
+
+  it("asks for the first page of /v1/events without a cursor", async () => {
+    const { urls, fetchFn } = recordingFetch();
+
+    const result = await listEvents(null, fetchFn);
+
+    expect(urls).toEqual(["/v1/events"]);
+    expect(result).toEqual({ ok: true, status: 200, data: { data: [], nextCursor: null } });
+  });
+
+  it("passes the cursor, URL-encoded", async () => {
+    const { urls, fetchFn } = recordingFetch();
+
+    await listEvents("ab_c-1", fetchFn);
+    await listEvents("a+b/c=", fetchFn);
+
+    expect(urls).toEqual(["/v1/events?cursor=ab_c-1", "/v1/events?cursor=a%2Bb%2Fc%3D"]);
+  });
+});
+
+describe("appendPage", () => {
+  const event = (id: number) => ({ id }) as PublicEvent;
+
+  it("adds the next page after what is already shown, in order", () => {
+    expect(appendPage([event(1), event(2)], [event(3), event(4)]).map((e) => e.id)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("never shows an event twice, e.g. if the same page is appended twice", () => {
+    const shown = appendPage([event(1), event(2)], [event(2), event(3)]);
+
+    expect(shown.map((e) => e.id)).toEqual([1, 2, 3]);
+    expect(appendPage(shown, [event(2), event(3)]).map((e) => e.id)).toEqual([1, 2, 3]);
+  });
+
+  it("returns a new array, leaving the old one untouched (React state)", () => {
+    const shown = [event(1)];
+
+    expect(appendPage(shown, [event(2)])).not.toBe(shown);
+    expect(shown).toHaveLength(1);
   });
 });

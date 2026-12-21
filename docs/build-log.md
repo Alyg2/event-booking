@@ -1113,3 +1113,191 @@ substitute: read an entry, then answer its questions without looking.
     out-of-range error otherwise.*
 12. What does "one public read path" buy us? *Visibility rules and the
     public shape (no email) live in one place and can't be forgotten.*
+
+## 009 Public event list
+
+### What was built
+
+- `api/src/pagination.ts`: the cursor pagination module (PRD deep module
+  #5), shared by every list endpoint (this one now; My events, My bookings
+  and attendee lists later).
+  - `encodeCursor(scope, key)`: base64url of the JSON `{ scope, key }`.
+    `key` is the sort key of the last item on the page, e.g. `{ startsAt:
+    "2030-01-01T19:00:00.123456Z", id: 42 }`. `scope` says which list and
+    filter made it.
+  - `decodeCursor(cursor, scope, keySchema)`: the reverse, checked
+    strictly. Not base64url, longer than 512 characters, not JSON, wrong
+    shape, or a different `scope` all give 400 `INVALID_CURSOR`. The caller
+    supplies a zod schema for the key, because each list has its own sort
+    key. The error never echoes the cursor.
+  - `buildPage({ rows, limit, scope, toItem, keyOf })`: the caller fetched
+    `limit + 1` rows; if the extra row came back there's another page, so
+    it is dropped and `nextCursor` is made from the last row kept;
+    otherwise `nextCursor` is `null`.
+  - `limitSchema`: `?limit=` as a string of digits, 1 to 50, default 20.
+    51 is a 400, not quietly clamped to 50.
+- `api/src/events/schemas.ts`:
+  - `listEventsQuerySchema`: `limit`, optional `cursor`, optional `from` /
+    `to` (ISO 8601 with `Z` or an offset; `2027-03-01T00:00` is refused),
+    and `from` must be before `to` (compared as instants, so `01:00+01:00`
+    equals `00:00Z`). Unknown parameters are dropped. The result is a plain
+    object of strings and numbers, easy to turn into a cache key for issue
+    019.
+  - `cursorKeySchema`: what a public-list cursor's key may contain: a UTC
+    instant with exactly six fractional digits (a real calendar date, year
+    1 or later) and an id within the integer range. Anyone can forge a
+    cursor, so a value Postgres couldn't parse must be a 400 here, not a
+    500 there.
+- `api/src/events/service.ts`:
+  - `PUBLIC_EVENT_SELECT` gains one column, `starts_at_key`:
+    `to_char(e.starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+    the start time as text with all six microsecond digits. Only cursors use
+    it; `toPublicEvent` doesn't send it to clients. (The brief suggested
+    `starts_at::text`; `to_char` in UTC gives one fixed format whatever the
+    database session's timezone is, which makes the cursor easy to validate.)
+  - `publicListScope({ from, to })`: `["events", from, to]` as JSON, the
+    cursor's scope.
+  - `listPublic(query)`: decodes the cursor (if any), builds the WHERE from
+    fixed SQL fragments with `$n` placeholders (upcoming: `e.starts_at >
+    now()`; or `e.starts_at >= $1::timestamptz` / `e.starts_at <
+    $2::timestamptz`; plus the keyset condition `(e.starts_at, e.id) >
+    ($3::timestamptz, $4)`), orders by `e.starts_at, e.id`, fetches `limit +
+    1`, and hands the rows to `buildPage`. It goes through the one public
+    read path, so a list item is exactly what `GET /v1/events/:id` returns.
+- `api/src/events/routes.ts`: `GET /v1/events`, public, `200 { data,
+  nextCursor }`.
+- The `(starts_at, id)` index already existed (migration 0003), so no new
+  migration.
+- `web/src/events.ts`: `listEvents(cursor)` (`/v1/events` or
+  `/v1/events?cursor=...`, URL-encoded), the `ListPage<T>` type, and
+  `appendPage(shown, next)`, which puts the next page after what's shown
+  and drops any id already there (a double click appending one page twice
+  can't show an event twice or give React duplicate keys).
+- `web/src/pages/HomePage.tsx`: `/` lists events: the title links to
+  `/events/:id`, then date and time in the viewer's timezone, location,
+  "N of M seats left" and a "Cancelled" badge. "Load more" fetches the next
+  page with `nextCursor` and appends it, so the list never jumps or
+  repeats; the button is disabled while loading and disappears on the last
+  page. The API health line stays at the bottom (the deploy check in
+  docs/todo-for-aly.md uses it). `web/src/styles.css`: list styling.
+- README: the `GET /v1/events` row and a "Lists and pagination" section.
+- Tests: `pagination.test.ts` (9), 8 more in `events/schemas.test.ts`,
+  `events/list.test.ts` (18, against the real database), 5 more in
+  `web/src/events.test.ts`.
+
+### Concepts, with examples
+
+- **Offset pagination and why it breaks.** `ORDER BY starts_at LIMIT 3
+  OFFSET 3` means "skip 3 rows, take 3". Say the list is A B C | D E F.
+  You load page 1 (A B C). Meanwhile someone creates event Z that starts
+  sooner. Now the list is Z A B C D E F, and page 2 = skip 3 = C D E: C
+  shows up twice. Delete A instead and page 2 becomes E F G: D is skipped,
+  and you never see it. Offset is also slow deep down: `OFFSET 100000`
+  makes the database read and throw away 100,000 rows.
+- **Keyset (cursor) pagination.** Instead of "skip N rows", say "start after
+  the last row I saw": `WHERE (starts_at, id) > (C's starts_at, C's id)`.
+  Insert Z before A? Page 2 is still "after C" = D E F. No duplicates, no
+  gaps (the stability test does exactly this). And it's fast at any depth,
+  because the index jumps straight to C.
+- **Why a tiebreaker column.** Two events can start at the same moment
+  (two gigs at 19:00). If we sorted by `starts_at` alone, "after 19:00"
+  would skip the second 19:00 event, and "at or after 19:00" would repeat
+  the first. Adding the unique `id` makes every position in the order
+  unique: (19:00, 4) then (19:00, 9). The ORDER BY and the cursor must use
+  the same columns.
+- **Row-value comparison.** `(a, b) > (x, y)` is SQL for "a > x, or a = x
+  and b > y", which is exactly the order `ORDER BY a, b` walks. Postgres can
+  use the `(starts_at, id)` index for it as one range scan: find (x, y) in
+  the index, read forward `limit + 1` entries, stop. Writing it by hand as
+  `a > x OR (a = x AND b > y)` means the same, but the planner is much less
+  likely to use the index well.
+- **The limit + 1 trick.** Ask for 21 rows when the page is 20. Got 21?
+  There's more: return 20 and a cursor. Got 20 or fewer? Last page:
+  `nextCursor: null`. One query, no `COUNT(*)`, and no "Load more" button
+  that leads to an empty page when the last page is exactly full (tested).
+- **Opaque cursors.** The client gets `eyJzY29wZSI6...` and sends it back
+  unchanged. It is just base64 of JSON (not secret, not signed), but we
+  promise nothing about what's inside, so we can change the format later
+  (add a field, change the sort) without breaking clients. Because anyone
+  can decode and edit it, it's validated like any other input: a forged
+  `startsAt` of `'; DROP TABLE events; --` is a 400 `INVALID_CURSOR`
+  (and even if it got through, it travels as a `$n` parameter, never as SQL).
+- **A cursor belongs to one list and filter.** The cursor carries a scope,
+  `["events", from, to]`. A cursor from "events from 1 March" used on
+  "upcoming events" is refused, because its position only makes sense in
+  the list that made it.
+- **Capping page size.** `limit` is at most 50. Without a cap, one request
+  for `limit=1000000` makes the database read, the API serialize and the
+  network send a million rows: an easy way to hurt the service. A 400
+  (rather than silently clamping) tells the client the rule.
+- **Why no total counts.** "Showing 20 of 4,812" needs `SELECT count(*)`,
+  which in Postgres reads every matching row, on every page view. The UI
+  only needs "is there more?", which limit + 1 answers for free. With
+  infinite scroll / "Load more", a total isn't needed.
+- **The microsecond pitfall.** Postgres stores timestamps to the
+  microsecond (`10:00:00.123001`); a JS `Date` only to the millisecond.
+  If the cursor held a Date, events at .123001, .123002 and .123003 would
+  all become .123. Page 1 ends at the .123001 event; the cursor says
+  ".123"; `(starts_at, id) > (.123000, id1)` lets the .123001 row in again
+  if its id is higher... and depending on ids it either repeats or skips.
+  Seed data made with `now() + interval '3 days'` has microseconds, so this
+  happens for real. So the cursor stores Postgres's own text,
+  `"2030-03-01T10:00:00.123001Z"`, and Postgres parses it back exactly
+  (tested with three events a microsecond apart, one per page).
+- **Upcoming by the database's clock.** `starts_at > now()` uses
+  Postgres's time, so every API instance agrees on what "upcoming" means
+  at a given moment, whatever their own clocks say.
+- **Inclusive start, exclusive end.** `from <= starts_at < to`. Ask for
+  January (`from=Jan 1, to=Feb 1`) and then February (`from=Feb 1, to=Mar
+  1`): an event at exactly midnight on 1 February is in February only, never
+  in both and never in neither.
+
+### Interview lines
+
+- "Lists use keyset pagination: the cursor holds the last row's (starts_at,
+  id), and the next page is WHERE (starts_at, id) > the cursor. Unlike
+  OFFSET, inserts and deletes between requests can't cause duplicates or
+  gaps, and it's an index range scan at any depth."
+- "id is the tiebreaker, so the order is total even when two events start
+  at the same moment."
+- "I fetch limit + 1 rows to know if there's another page, so there's no
+  COUNT(*); we deliberately don't return totals."
+- "Cursors are opaque base64url JSON, validated with zod like any input,
+  and scoped to the filter that produced them; a forged or mismatched
+  cursor is a 400, never a 500."
+- "Timestamps in the cursor are Postgres text with microseconds, because a
+  JS Date would truncate to milliseconds and break the comparison."
+- "Page size is capped at 50 to protect the database."
+
+### Explain-back questions
+
+1. Page 1 shows A B C. Someone adds Z before A. What does OFFSET 3 show
+   next, and what does the cursor show? *OFFSET: C D E (C repeats). Cursor:
+   D E F.*
+2. Why is `id` in the sort and the cursor? *Several events can share a
+   start time; id makes each position unique so nothing is skipped or
+   repeated.*
+3. What does `(starts_at, id) > ($1, $2)` mean? *starts_at later, or the
+   same starts_at and a bigger id: exactly the ORDER BY.*
+4. Why is it fast on page 500? *The (starts_at, id) index finds the cursor's
+   position directly; OFFSET would read and discard all earlier rows.*
+5. How do we know there's a next page without counting? *Fetch limit + 1;
+   if the extra row exists, there's more.*
+6. What happens with `limit=51`? *400 VALIDATION_FAILED; the cap protects
+   the database.*
+7. Is the cursor secret? *No, it's base64 JSON. It's opaque (clients mustn't
+   rely on its contents) and validated like any input.*
+8. What if someone edits the cursor? *If it doesn't decode or doesn't match
+   the key schema or scope: 400 INVALID_CURSOR. Values are SQL parameters,
+   so no injection.*
+9. Why not put a JS Date in the cursor? *It drops microseconds, so rows a
+   few microseconds apart would repeat or be skipped.*
+10. What does the list show with no filter? *Upcoming events: starts_at
+    after the database's now(), cancelled ones included with their status.*
+11. With `from` and `to`, which ends are included? *from yes, to no, so
+    back-to-back ranges don't overlap.*
+12. Why no total count? *count(*) reads every matching row on every
+    request; "Load more" only needs to know if there's more.*
+13. Why does the web app still dedupe by id in `appendPage`? *Belt and
+    braces: a double click could append the same page twice; React also
+    needs unique keys.*
