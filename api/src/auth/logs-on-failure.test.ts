@@ -21,6 +21,7 @@ const app = createApp({
   live: noLiveUpdates(),
   jwtSecret: TEST_JWT_SECRET,
   bcryptCost: TEST_BCRYPT_COST,
+  instanceId: "test",
 });
 
 afterAll(async () => {

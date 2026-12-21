@@ -85,7 +85,7 @@ export function HomePage() {
       )}
       {health?.status === "ok" && (
         <p className="muted">
-          API is up. Database: {health.db}. Redis: {health.redis}.
+          API is up. Database: {health.db}. Redis: {health.redis}. Served by: {health.instance}.
         </p>
       )}
       {health?.status === "error" && <p role="alert">API problem: {health.message}</p>}

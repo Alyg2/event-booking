@@ -1,5 +1,5 @@
 export type Health =
-  | { status: "ok"; db: string; redis: string }
+  | { status: "ok"; db: string; redis: string; instance: string }
   | { status: "error"; message: string };
 
 // Every API error looks like { error: { code, message } }.
@@ -26,6 +26,7 @@ export async function fetchHealth(fetchFn: typeof fetch = fetch): Promise<Health
     return { status: "error", message: errorMessage(body) ?? `The API responded with HTTP ${res.status}` };
   }
 
-  const { db, redis } = body as { db: string; redis: string };
-  return { status: "ok", db, redis };
+  // instance: which API server answered (several can sit behind a load balancer).
+  const { db, redis, instance } = body as { db: string; redis: string; instance: string };
+  return { status: "ok", db, redis, instance };
 }

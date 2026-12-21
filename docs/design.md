@@ -393,8 +393,9 @@ and `openStream(eventId, res)`, in `api/src/live.ts`; the browser side is
   field whose name contains `password`, `token`, `authorization` or `secret`
   is replaced with `[REDACTED]` at any depth, so a careless log call can't
   leak a credential.
-- **`/v1/health`**: `200 { db: "ok", redis: "ok" | "degraded" }`, `503` only
-  when Postgres is down. The platform restarts or pulls a server whose health
+- **`/v1/health`**: `200 { db: "ok", redis: "ok" | "degraded", instance }`,
+  `503` only when Postgres is down. `instance` names the server that answered
+  (`INSTANCE_ID`, else the hostname), so load balancing is visible (issue 022). The platform restarts or pulls a server whose health
   check fails; Redis being down shouldn't do that, since the app works
   without it.
 - `helmet` sets the security headers; an SPA fallback returns `index.html`
@@ -596,5 +597,7 @@ left open. Each is also marked "(changed during build: ...)" in
 | Seed | about 8 events, a demo login | Two organizers, 8 events 2 to 21 days ahead, one with 1 seat left; only the demo attendee can log in. Re-running replaces only the demo organizers' events. |
 | Nightly reset | truncate and reseed | Runs migrations first, truncate + seed in one transaction, shares the deploy's concurrency group; the list cache is not cleared. |
 | CI | typecheck, tests, deploy | Also an `image` job building the Dockerfile on every push. |
-| Environment | five variables | Plus optional `WEB_DIST_DIR` (set by the image); CI secret `NEON_DATABASE_URL`. |
+| Environment | five variables | Plus optional `WEB_DIST_DIR` (set by the image) and `INSTANCE_ID` (issue 022); CI secret `NEON_DATABASE_URL`. |
+| Health | `{ db, redis }` | Also `instance` (issue 022, added after the PRD): which server answered, for the load-balanced demo. |
+| Load balancing | "works with more than one server" (stated, not demonstrated) | Issue 022: a local nginx + two API instances setup (compose profile `lb`) and `npm run demo:lb`. Local only; production stays one Render instance. |
 | Process | concept core built hands-on | Issues 003 onward built on `build-all` by an agent at Aly's request, with `docs/build-log.md` as the explain-back substitute; the mock interview happens after the build. |

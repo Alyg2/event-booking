@@ -508,5 +508,32 @@ Docs only; no code changed. What's left is yours:
    `issues/done/021-readme-and-design-doc.md` is yours to tick, after the mock
    interview. The build log's 021 entry has a 2-minute explanation script and
    the 10 most likely interview questions to practise with.
-5. Issue 022 (nginx in front of two API instances) will add its own README
-   section, where the placeholder comment is after "Tests and type checks".
+5. Issue 022 (nginx in front of two API instances) added its README section,
+   "Load-balanced demo", after "Tests and type checks" (see 022 below).
+
+## 022 Local load balancer
+
+Nothing needs an account or a secret beyond the `JWT_SECRET` already in your
+`.env`. To try it yourself:
+
+1. `docker compose --profile lb up -d --build --wait`, then
+   `npm run demo:lb`. Open http://localhost:8080 and reload a few times:
+   the health line at the bottom says "Served by: api-1", then "api-2".
+2. Stop only the demo containers when done:
+   `docker compose --profile lb stop nginx api-1 api-2` then
+   `docker compose --profile lb rm -f nginx api-1 api-2 migrate`
+   (not `down`, which also removes the Postgres and Redis containers).
+
+Decisions to confirm:
+
+- The demo instances use your dev database and Redis db 0 (same as
+  `npm run dev`), so each run adds one "LB demo ..." event and the
+  `lb-demo@example.com` user to your dev data. Alternative: a separate
+  database for the demo (needs an extra create-database step).
+- Part 3 shows the shared counter with the per-email failure limit (6th
+  wrong password = 429) rather than 21 logins against the per-IP limit, so
+  it can be re-run at once without locking your IP out of login for a
+  minute.
+- `GET /v1/health` now includes `instance`, also in production (Render's
+  container id there unless you set `INSTANCE_ID`). It reveals only an
+  opaque container id; say if you'd rather hide it in production.

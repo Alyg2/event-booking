@@ -10,6 +10,10 @@ const configSchema = z.object({
   // Express serves the web app and the API from one origin. Unset in
   // development, where Vite serves the web app.
   WEB_DIST_DIR: z.string().min(1).optional(),
+  // Optional name for this server, returned by GET /v1/health so you can see
+  // which instance behind a load balancer answered (e.g. "api-1"). When
+  // unset, index.ts uses the machine's hostname (in Docker: the container id).
+  INSTANCE_ID: z.string().min(1).optional(),
 });
 
 export type Config = z.infer<typeof configSchema>;

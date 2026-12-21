@@ -53,6 +53,15 @@ describe("loadConfig", () => {
     expect(loadConfig({ ...validEnv, WEB_DIST_DIR: "/app/web/dist" }).WEB_DIST_DIR).toBe("/app/web/dist");
   });
 
+  it("accepts an optional INSTANCE_ID (names this server in /v1/health)", () => {
+    expect(loadConfig(validEnv).INSTANCE_ID).toBeUndefined();
+    expect(loadConfig({ ...validEnv, INSTANCE_ID: "api-1" }).INSTANCE_ID).toBe("api-1");
+  });
+
+  it("rejects an empty INSTANCE_ID", () => {
+    expect(() => loadConfig({ ...validEnv, INSTANCE_ID: "" })).toThrow(/INSTANCE_ID/);
+  });
+
   it("rejects a negative TRUST_PROXY_HOPS", () => {
     expect(() => loadConfig({ ...validEnv, TRUST_PROXY_HOPS: "-1" })).toThrow(/TRUST_PROXY_HOPS/);
   });

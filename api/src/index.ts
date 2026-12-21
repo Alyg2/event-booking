@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { Redis } from "ioredis";
 import pg from "pg";
 import { createApp } from "./app.js";
@@ -61,6 +62,9 @@ const app = createApp({
   jwtSecret: config.JWT_SECRET,
   webDistDir: config.WEB_DIST_DIR,
   trustProxyHops: config.TRUST_PROXY_HOPS,
+  // In Docker the hostname is the container id, so even without INSTANCE_ID
+  // two containers report different names.
+  instanceId: config.INSTANCE_ID ?? hostname(),
 });
 
 // Express 5 calls this both on success and on failure (e.g. port in use),

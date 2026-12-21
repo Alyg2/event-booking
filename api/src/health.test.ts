@@ -29,21 +29,21 @@ afterAll(async () => {
 
 describe("GET /v1/health", () => {
   it("returns 200 with db and redis ok when both are up", async () => {
-    const app = createApp({ logger, db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET });
+    const app = createApp({ logger, db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "api-test" });
 
     const res = await request(app).get("/v1/health");
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ db: "ok", redis: "ok" });
+    expect(res.body).toEqual({ db: "ok", redis: "ok", instance: "api-test" });
   });
 
   it("still returns 200 but reports redis as degraded when Redis is unavailable", async () => {
-    const app = createApp({ logger, db, redis: deadRedis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET });
+    const app = createApp({ logger, db, redis: deadRedis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "api-test" });
 
     const res = await request(app).get("/v1/health");
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ db: "ok", redis: "degraded" });
+    expect(res.body).toEqual({ db: "ok", redis: "degraded", instance: "api-test" });
   });
 
   it("returns 503 DATABASE_UNAVAILABLE when the database is down", async () => {
@@ -54,6 +54,7 @@ describe("GET /v1/health", () => {
       redis,
       live: noLiveUpdates(),
       jwtSecret: TEST_JWT_SECRET,
+      instanceId: "api-test",
     });
 
     const res = await request(app).get("/v1/health");
@@ -65,8 +66,16 @@ describe("GET /v1/health", () => {
     expect(lines.map((line) => JSON.parse(line).msg)).toContain("health check: database unavailable");
   });
 
+  it("says which instance answered, so a load balancer's round robin is visible", async () => {
+    const one = createApp({ logger, db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "api-1" });
+    const two = createApp({ logger, db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "api-2" });
+
+    expect((await request(one).get("/v1/health")).body.instance).toBe("api-1");
+    expect((await request(two).get("/v1/health")).body.instance).toBe("api-2");
+  });
+
   it("does not send any Redis command", async () => {
-    const app = createApp({ logger, db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET });
+    const app = createApp({ logger, db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "api-test" });
     const before = await redis.info("stats");
 
     await request(app).get("/v1/health");

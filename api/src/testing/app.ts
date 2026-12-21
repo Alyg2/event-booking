@@ -62,6 +62,7 @@ export function useTestApp(
     bcryptCost: TEST_BCRYPT_COST,
     now,
     trustProxyHops: options.trustProxyHops,
+    instanceId: "test",
   });
 
   // Subscribed before the first test, so no published update is missed.

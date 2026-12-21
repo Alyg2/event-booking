@@ -3439,3 +3439,246 @@ no `OFFSET` scan); why migrations are forward-only with expand/contract
 (they run before the new code is live); why 404 instead of 403 for someone
 else's booking (a 403 would reveal it exists); why login compares against
 a dummy hash (equal timing, so no email enumeration).
+
+## 022 Local load balancer (nginx + two API instances)
+
+Added by Aly after the PRD. The README always claimed "the API is
+stateless, so it can run behind a load balancer"; this issue proves it on
+your machine with nginx in front of two copies of the production image,
+and a script that shows four things happening.
+
+### What was built
+
+- `api/src/health.ts`, `api/src/app.ts`: `GET /v1/health` now returns
+  `{ db, redis, instance }`. `createApp` takes a required `instanceId`
+  and hands it to the health router. Required (not defaulted) so every
+  caller says explicitly which server it is; the tests pass `"test"`.
+  Why: without it you can't *see* which server answered, so round robin
+  and failover would be invisible.
+- `api/src/config.ts`: optional `INSTANCE_ID` (non-empty string if set).
+- `api/src/index.ts`: passes `config.INSTANCE_ID ?? os.hostname()`. In
+  Docker the hostname is the container id, so even without the variable
+  two containers report different names. The fallback lives in index.ts
+  because it is the only file that touches the real machine.
+- Tests: `health.test.ts` (the existing body checks now include
+  `instance`, plus a new test with two apps, `api-1` and `api-2`, each
+  reporting its own name); `config.test.ts` (optional, set, and empty is
+  rejected); the other `createApp` callers (`app.test.ts`,
+  `auth/logs-on-failure.test.ts`, `testing/app.ts`) pass `instanceId:
+  "test"`. Web: `web/src/health.ts` returns `instance` too, and the home
+  page says "API is up. Database: ok. Redis: ok. Served by: api-1." so
+  reloading http://localhost:8080 shows the alternation in a browser
+  (`web/src/health.test.ts` updated first).
+- `docker-compose.yml`: four new services, all under `profiles: ["lb"]`,
+  so `docker compose up -d --wait` still starts only Postgres and Redis.
+  - `migrate`: builds the root Dockerfile once (image `event-booking:lb`),
+    runs `node dist/cli/migrate.js` and exits. Why a separate one-off job:
+    the schema must be current before any instance serves, and two
+    instances migrating at the same moment would race.
+  - `api-1`, `api-2`: the same image, `depends_on` migrate with
+    `service_completed_successfully` and Postgres/Redis healthy. Shared
+    environment through a YAML anchor (`&api-env`, merged with `<<:`):
+    `DATABASE_URL` and `REDIS_URL` use the compose service names
+    (`postgres:5432`, `redis:6379`), because inside a container
+    `localhost` is the container itself. `JWT_SECRET:
+    ${JWT_SECRET:?...}` is interpolated by compose from your `.env` (or
+    shell) and fails with a clear message if missing; the secret never
+    appears in the file. `TRUST_PROXY_HOPS: "1"` (exactly one nginx in
+    front). `INSTANCE_ID` api-1 / api-2. Host ports 8081 / 8082 so the
+    demo can talk to one instance directly. Docker healthcheck with
+    `node -e "fetch(...)"` (the slim image has no curl). `stop_grace_period:
+    12s` (the app's own shutdown gives up after 10 s).
+  - `nginx` (`nginx:1.27`): host port 8080, our config mounted read-only,
+    starts only once both APIs are healthy.
+  - Decision: the instances use the dev database and Redis db 0, the same
+    as `npm run dev`. A separate Redis db would have kept demo counters
+    apart, but the list cache must live next to the database it caches:
+    with dev data in Postgres and a different Redis db, an event created
+    by `npm run dev` wouldn't invalidate the demo's cached list. (Pub/sub
+    ignores db numbers anyway.)
+- `nginx/nginx.conf` (new, commented line by line): an `upstream api`
+  with `api-1:3000` and `api-2:3000`, round robin (the default),
+  `max_fails=1 fail_timeout=10s`, `resolve` + `resolver 127.0.0.11` so a
+  restarted container's new IP is picked up, `keepalive 16`.
+  `proxy_next_upstream error timeout http_502 http_503` with 2 tries;
+  `X-Forwarded-For $proxy_add_x_forwarded_for`, `Host`,
+  `X-Forwarded-Proto`; `add_header X-Upstream $upstream_addr` so the demo
+  can see who answered; an access log line with `upstream=` and
+  `upstream_status=`. A separate `location` for `/v1/events/:id/stream`
+  with `proxy_buffering off` and `proxy_read_timeout 1h`.
+- `scripts/lb-demo.mjs` (new), run with `npm run demo:lb` (root
+  `package.json`): plain Node 22 (`fetch`, `child_process`), no
+  dependencies. Four labelled parts: 6 health checks through nginx;
+  log in on api-1, create an event and book it on api-2 with api-1's
+  token, while an SSE stream on api-1 receives the booking; 6
+  wrong-password logins through nginx for a fresh email, the 6th `429`;
+  `docker compose stop api-2`, 6 requests all `200` from api-1, then
+  `start api-2` and wait until nginx balances across both again. It's
+  re-runnable: the demo account `lb-demo@example.com` is logged in, or
+  signed up on the first run only (sign-up is limited to 5 an hour per
+  IP); part 3 uses a new email each run. Each run creates one event (the
+  demo user can create 10 an hour). Ran end to end twice; output is in
+  the README.
+- README: section "Load-balanced demo" (run, what to look for in each
+  part, how to stop only the demo containers), project layout, health in
+  the API table; `.env.example` (commented `INSTANCE_ID`);
+  `docs/design.md` and `docs/prd.md` note the new `instance` field.
+
+### Concepts, with examples
+
+- **Load balancing.** One address (localhost:8080) in front of several
+  servers; the balancer picks one per request. Strategies:
+  - *Round robin* (what we use): 1st request api-1, 2nd api-2, 3rd api-1.
+    Simple and fair when requests cost about the same.
+  - *Least connections* (`least_conn`): send to whoever has fewest open
+    connections. Better when some requests are long, e.g. SSE streams
+    that stay open for an hour: round robin could pile 500 streams on
+    one server just by bad luck in the order.
+  - *Sticky sessions* (`ip_hash`, or a cookie): one client always goes to
+    the same server. Needed only when a server keeps per-user state in
+    memory (an in-memory session, an in-memory rate-limit counter). We
+    don't, so we don't need it, and that's good: sticky sessions make
+    load uneven and lose the user's "session" when that server dies.
+- **Stateless servers.** "Stateless" doesn't mean no state; it means the
+  state isn't *in the server process*. Ours lives in Postgres (users,
+  events, bookings, refresh tokens, idempotency keys) and Redis
+  (rate-limit counters, list cache). Three concrete consequences you can
+  see in the demo:
+  - The access token is a JWT signed with `JWT_SECRET`. Any instance with
+    the same secret can verify it without asking anyone: in part 2 the
+    token signed by api-1 (login on :8081) creates an event on api-2. If the two
+    instances had different secrets, every other request would be a 401.
+    That's why compose takes one `JWT_SECRET` for both.
+  - Rate-limit counters are in Redis (part 3). If each instance counted in
+    its own memory, a client would get 5 tries per instance, 10 with two,
+    50 with ten: the limit would grow with your server count.
+  - The one thing that *is* per-instance is an open SSE connection (a TCP
+    socket can only be held by one process). Redis pub/sub bridges that:
+    the instance that commits a booking publishes; every instance is
+    subscribed and writes to the streams it holds (part 2).
+- **Health checks.** Two kinds:
+  - *Active*: the balancer calls `/health` every few seconds and removes a
+    failing server before users notice. nginx Plus and cloud load
+    balancers do this; Render does it on our `/v1/health`.
+  - *Passive*: no probing; the balancer watches real traffic. Open-source
+    nginx only has this: `max_fails=1 fail_timeout=10s` means "one failed
+    attempt (as defined by `proxy_next_upstream`) and the server is left
+    out for 10 s, then tried again with a real request". The cost: one
+    real request per outage hits the dead server first. In part 4 that is
+    "nginx tried: api-2 then api-1, 2006 ms": the stopped container's IP
+    no longer answered, nginx waited `proxy_connect_timeout` (2 s), then
+    retried on api-1, and the user still got a 200, only slower.
+  - *Docker healthchecks* are a third, separate thing: compose uses them
+    to decide startup order (`--wait`, `depends_on: service_healthy`), not
+    to route traffic.
+  - What `/v1/health` means: Postgres down = 503 (unhealthy: take me out,
+    nothing works without it). Redis down = 200 `"redis": "degraded"`: the
+    app still works (limits and cache fail open), so a load balancer
+    should keep sending traffic. If Redis outages were 503, one Redis blip
+    would take *every* instance out at once, a total outage caused by the
+    health check itself.
+- **X-Forwarded-For and trusted proxy hops.** Behind nginx, the API's
+  socket peer is nginx, so every client would look like the same IP and
+  share one login limit. nginx appends the real client address:
+  `$proxy_add_x_forwarded_for` = whatever the client sent + its real
+  address. Example: an attacker sends `X-Forwarded-For: 6.6.6.6`; nginx
+  forwards `6.6.6.6, 172.18.0.1`. With `TRUST_PROXY_HOPS=1` Express
+  trusts exactly one entry from the right (the one our nginx wrote), so
+  `req.ip` is `172.18.0.1` and the fake `6.6.6.6` is ignored. With 0 it
+  would use the socket (nginx's IP, everyone shares a limit); with 2 it
+  would trust the attacker's entry (and they could reset their limit by
+  changing the header every request). The number must equal the real
+  number of proxies you control: 1 here, 1 behind Render.
+- **Retries at the proxy vs idempotency.** `proxy_next_upstream error
+  timeout http_502 http_503` lets nginx retry a failed request on the
+  other server. But nginx deliberately won't re-send a POST that it has
+  already sent once (unless you add `non_idempotent`, which we don't).
+  Example: nginx sends "book a seat" to api-1, api-1 books it and then
+  takes too long to answer; re-sending to api-2 could book twice for
+  someone who only clicked once. A POST is only moved to api-2 when api-1
+  couldn't be connected to at all (nothing was sent, so nothing
+  happened). Safe repeats are the client's job: it retries with the same
+  `Idempotency-Key`, and the API returns the stored result.
+- **SSE through a proxy.** Two defaults break streaming:
+  `proxy_buffering on` (nginx collects the response before passing it on,
+  so a 200-byte message sits in a buffer) and `proxy_read_timeout 60s`
+  (nginx cuts an upstream that's been silent for 60 s). We turn buffering
+  off and set the timeout to 1 h; the API's `: ping` every 25 s keeps the
+  connection from ever looking idle to any proxy with a shorter limit.
+  `proxy_http_version 1.1` + `Connection ""` keeps one long-lived HTTP/1.1
+  connection to the instance (nginx speaks HTTP/1.0 to upstreams by
+  default).
+- **Graceful shutdown when an instance stops.** `docker compose stop
+  api-2` sends SIGTERM. The app (issue 004/018) stops accepting
+  connections, ends its SSE streams so `server.close()` can finish, lets
+  in-flight requests complete, closes Postgres and Redis, logs `shutdown
+  complete` (checked in the container log). Browsers whose stream was on
+  api-2 reconnect through nginx, land on api-1, and refetch the event, so
+  nothing is missed. Only if it hangs does Docker kill it after
+  `stop_grace_period` (12 s).
+
+### Interview lines
+
+- "I proved the API is stateless by running two instances behind nginx:
+  requests alternate, a token from one works on the other, rate limits
+  are shared through Redis, and killing one instance loses no requests."
+- "Sticky sessions are a smell: they mean a server holds state it
+  shouldn't. Our only per-instance state is open SSE sockets, and Redis
+  pub/sub fans every update out to all instances."
+- "Health returns 503 only when Postgres is down. Redis down is
+  'degraded' but 200, otherwise one Redis blip would pull every instance
+  out of the pool at once."
+- "TRUST_PROXY_HOPS equals the number of proxies I control. Trust more
+  and the client can spoof its IP through X-Forwarded-For; trust fewer
+  and everyone shares the proxy's IP."
+- "The proxy only retries a POST if it never reached the server. Retrying
+  a request that may have been processed is the client's decision, made
+  safe with an Idempotency-Key."
+
+### Explain-back questions
+
+1. Why does `/v1/health` return `instance`? *To see which server answered,
+   so round robin and failover are visible.*
+2. Where does the instance id come from? *`INSTANCE_ID`, else
+   `os.hostname()` (the container id in Docker), chosen in index.ts.*
+3. Why must api-1 and api-2 have the same `JWT_SECRET`? *Tokens are
+   verified locally with the secret; a token signed by one must verify on
+   the other, or every other request would be 401.*
+4. What would break if rate-limit counters were in process memory? *Each
+   instance would count separately: 5 failures allowed per instance, so
+   the limit grows with the number of servers.*
+5. An SSE client is on api-1, the booking goes to api-2. How does api-1
+   know? *api-2 publishes to the Redis channel after commit; api-1 is
+   subscribed and writes the message to its own streams.*
+6. Round robin vs least connections: when is the second better? *When
+   request lengths vary a lot, e.g. long SSE streams.*
+7. Do we need sticky sessions? Why not? *No: no per-user state in memory.
+   Sticky sessions would make load uneven and lose state when a server
+   dies.*
+8. Active vs passive health checks; which does nginx OSS have? *Active =
+   the balancer probes; passive = it watches real requests. OSS nginx
+   only has passive (`max_fails` / `fail_timeout`).*
+9. Why was one request in part 4 slow (about 2 s)? *It was the passive
+   check finding api-2 dead: nginx waited `proxy_connect_timeout` (2 s),
+   then retried on api-1. After that api-2 was skipped.*
+10. Why is Redis down "degraded" and still 200? *The app works without
+    Redis (fail open). A 503 would make the balancer remove every instance
+    at once.*
+11. A client sends `X-Forwarded-For: 6.6.6.6`. What IP does the rate
+    limiter see, and why? *The address nginx appended (the last entry),
+    because `TRUST_PROXY_HOPS=1` trusts only one hop from the right.*
+12. Why doesn't nginx retry a POST booking on the other server after a
+    timeout? *It may already have been processed; resending could book
+    twice. Only connection failures (nothing sent) are retried. Clients
+    retry safely with the same Idempotency-Key.*
+13. Which two nginx defaults break SSE, and what did we set? *Buffering
+    (turned off) and the 60 s read timeout (set to 1 h).*
+14. Why a separate `migrate` service? *Schema must be current before
+    either instance serves, and two instances migrating at once would
+    race; the APIs wait for it to exit successfully.*
+15. What happens to an open SSE stream when its instance is stopped? *The
+    app ends the stream during graceful shutdown; the browser reconnects
+    through nginx to the other instance and refetches the event.*
+16. Why not `docker compose --profile lb down` to stop the demo? *It would
+    also stop and remove the Postgres and Redis containers; we only stop
+    and remove the demo containers.*

@@ -14,7 +14,7 @@ import { noLiveUpdates } from "./testing/live.js";
 // until it is used.
 const db = new pg.Pool({ connectionString: "postgres://unused@localhost:1/unused" });
 const redis = new Redis({ lazyConnect: true });
-const app = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET });
+const app = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "test" });
 
 afterAll(async () => {
   await db.end();
@@ -25,7 +25,7 @@ afterAll(async () => {
 // address, not the proxy's, and must not be spoofable.
 describe("client IP behind proxies (TRUST_PROXY_HOPS)", () => {
   function appWithIpRoute(trustProxyHops?: number) {
-    const ipApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, trustProxyHops });
+    const ipApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, trustProxyHops, instanceId: "test" });
     ipApp.get("/ip", (req, res) => {
       res.json({ ip: req.ip });
     });
@@ -85,7 +85,7 @@ describe("serving the web app (SPA fallback)", () => {
   mkdirSync(join(webDistDir, "assets"));
   writeFileSync(join(webDistDir, "assets", "app.js"), "console.log('app')");
 
-  const webApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, webDistDir });
+  const webApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, webDistDir, instanceId: "test" });
 
   afterAll(() => {
     rmSync(webDistDir, { recursive: true, force: true });

@@ -1,4 +1,12 @@
 # Local development only. Production uses Neon (Postgres) and Upstash (Redis).
+#
+# `docker compose up -d --wait` starts only Postgres and Redis (for
+# `npm run dev`). The load-balanced demo (issue 022) is opt-in, behind the
+# "lb" profile:
+#   docker compose --profile lb up -d --build --wait
+# starts nginx (http://localhost:8080) in front of two API instances, api-1
+# (also on http://localhost:8081) and api-2 (http://localhost:8082).
+# See README "Load-balanced demo" and nginx/nginx.conf.
 services:
   postgres:
     image: postgres:17
@@ -25,6 +33,95 @@ services:
       interval: 2s
       timeout: 5s
       retries: 10
+
+  # ---- Load-balanced demo (profile "lb") ----------------------------------
+
+  # One-off job: apply pending migrations, then exit. Both API instances wait
+  # for it to finish successfully, so they never serve an old schema, and
+  # two instances never race to migrate at the same moment.
+  migrate:
+    profiles: ["lb"]
+    build: .
+    # The same image for migrate, api-1 and api-2: built once, run three times.
+    image: event-booking:lb
+    command: ["node", "dist/cli/migrate.js"]
+    environment:
+      # Inside the compose network Postgres is reachable by its service name.
+      DATABASE_URL: postgres://event_booking:event_booking@postgres:5432/event_booking
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api-1:
+    profiles: ["lb"]
+    image: event-booking:lb
+    environment: &api-env
+      # The same Postgres and Redis as `npm run dev` (dev data, Redis db 0).
+      # Every instance MUST share them: they hold all the state (users,
+      # bookings, rate-limit counters, the list cache, pub/sub), which is
+      # what makes the API servers themselves stateless and interchangeable.
+      DATABASE_URL: postgres://event_booking:event_booking@postgres:5432/event_booking
+      REDIS_URL: redis://redis:6379/0
+      # Read from your project .env (or the shell) by compose; never written
+      # here. Both instances MUST use the same secret: a token signed by
+      # api-1 is verified by api-2 on the next request.
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (see .env.example)}
+      # Exactly one proxy (nginx) sits in front: take the client IP from the
+      # last X-Forwarded-For entry, the one nginx wrote.
+      TRUST_PROXY_HOPS: "1"
+      INSTANCE_ID: api-1
+    ports:
+      # Direct access, for the demo's "listen on one, book through the other".
+      - "8081:3000"
+    healthcheck:
+      # The image has no curl or wget; Node 22's fetch does the same job.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/v1/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    # The app shuts down gracefully on SIGTERM (ends SSE streams, finishes
+    # in-flight requests, closes connections) within 10 s; give it 12.
+    stop_grace_period: 12s
+    depends_on: &api-depends
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  api-2:
+    profiles: ["lb"]
+    image: event-booking:lb
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api-2
+    ports:
+      - "8082:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/v1/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    stop_grace_period: 12s
+    depends_on: *api-depends
+
+  nginx:
+    profiles: ["lb"]
+    image: nginx:1.27
+    ports:
+      - "8080:80"
+    volumes:
+      # Our config replaces nginx's default site. Read-only: nginx never
+      # needs to write it.
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
 
 volumes:
   postgres-data:

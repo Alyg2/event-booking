@@ -35,6 +35,9 @@ type AppDeps = {
   // right, which are the ones our proxies wrote. Default 0: trust no header.
   // Never `true`: that trusts the leftmost entry, which the client can fake.
   trustProxyHops?: number;
+  // Names this server in GET /v1/health (INSTANCE_ID, else the hostname), so
+  // behind a load balancer you can see which instance answered.
+  instanceId: string;
 };
 
 // Builds the app without starting a server, so tests can call it with Supertest
@@ -49,6 +52,7 @@ export function createApp({
   now = () => new Date(),
   webDistDir,
   trustProxyHops = 0,
+  instanceId,
 }: AppDeps): express.Express {
   const app = express();
   app.set("trust proxy", trustProxyHops);
@@ -67,7 +71,7 @@ export function createApp({
   const bookings = createBookingsService({ db, publish: live.publish });
 
   const v1 = express.Router();
-  v1.use(healthRouter({ logger, db, redis }));
+  v1.use(healthRouter({ logger, db, redis, instanceId }));
   // Rate limits share the app's clock, so tests can move to the next window.
   const limits = { redis, logger, now };
   v1.use(authRouter(auth, limits));

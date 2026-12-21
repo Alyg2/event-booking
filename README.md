@@ -96,7 +96,8 @@ flowchart LR
 - **Stateless API servers.** No session or counter lives in a server's
   memory (only its open SSE connections), so more instances can run behind a
   load balancer: they share Postgres and Redis, and pub/sub delivers each
-  live update to all of them.
+  live update to all of them. See it locally with nginx and two instances:
+  [Load-balanced demo](#load-balanced-demo-nginx--two-api-instances).
 - **Deploys go through CI only.** Migrations run against Neon first; if one
   fails, nothing is deployed. Render's auto-deploy is off.
 
@@ -126,7 +127,8 @@ web/                 React app (npm workspace)
   src/*.ts           API client, router, live updates and other logic
 docs/                idea, PRD, design doc, build log
 issues/              task list, one file per issue (done ones in issues/done/)
-scripts/             CI helper scripts (deploy polling)
+scripts/             CI helper scripts (deploy polling), lb-demo.mjs
+nginx/               nginx.conf for the load-balanced demo
 .github/workflows/   ci.yml (test, build, deploy), nightly-reset.yml
 ```
 
@@ -175,7 +177,7 @@ You need **Node.js 22+** and **Docker** (Docker Desktop on Windows/macOS).
 
 6. Open http://localhost:5173. The home page lists upcoming events (with
    **Load more**) and, at the bottom, the API's health, e.g. "API is up.
-   Database: ok. Redis: ok." Click **Log in** to sign up or log in; the
+   Database: ok. Redis: ok. Served by: <your hostname>." Click **Log in** to sign up or log in; the
    header then shows your display name.
 
 In development the page is served by Vite on port 5173, and Vite forwards
@@ -206,7 +208,95 @@ because they share that database. To point tests elsewhere, set
 GitHub Actions runs `npm run typecheck` and `npm run test` on every push, with
 Postgres 17 and Redis 7 service containers (`.github/workflows/ci.yml`).
 
-<!-- Issue 022 adds its section here: "Load-balanced setup (nginx + two API instances)". -->
+## Load-balanced demo (nginx + two API instances)
+
+A local setup that shows the API is stateless and works with more than one
+server: nginx (http://localhost:8080) balances round robin across two
+containers of the production image, `api-1` (also on http://localhost:8081)
+and `api-2` (http://localhost:8082). Both use the same Postgres, Redis and
+`JWT_SECRET`. It's behind the compose profile `lb`, so the plain
+`docker compose up -d --wait` above still starts only Postgres and Redis.
+Production doesn't use it (one Render instance behind Render's proxy).
+
+Needs Docker and your `.env` with `JWT_SECRET` (compose reads it from
+there; nothing else is taken from `.env`). It uses your dev database and
+Redis db 0, like `npm run dev`.
+
+```
+docker compose --profile lb up -d --build --wait   # migrate, api-1, api-2, nginx
+npm run demo:lb
+```
+
+`up` first runs a one-off `migrate` container (the APIs start only after it
+succeeds), then the two APIs, then nginx once both pass their health check.
+The config is commented in [`nginx/nginx.conf`](nginx/nginx.conf). Open
+http://localhost:8080 and reload: the health line at the bottom says
+"Served by: api-1", then "api-2".
+
+What the demo prints, and what to look for (trimmed sample run):
+
+```text
+=== 1. Round robin: 6 health checks through nginx (:8080) ===
+  request 1: 200 answered by api-1  (db ok, redis ok)
+  request 2: 200 answered by api-2  (db ok, redis ok)
+  request 3: 200 answered by api-1  (db ok, redis ok)
+  ...
+=== 2. SSE fan-out: listen on api-1 (:8081), book through api-2 (:8082) ===
+  logged in lb-demo@example.com on api-1 (the access token was signed by api-1)
+  api-2 accepted that token (same JWT_SECRET) and created event 1: 10 seats left
+  SSE stream open on api-1: 200 text/event-stream; charset=utf-8
+  booked one seat through api-2: 201
+  api-1's stream received: {"eventId":1,"version":2,"seatsLeft":9,...}
+=== 3. Shared rate limit: wrong-password logins through nginx (5 failures per email per 15 min) ===
+  attempt 1: 401 INVALID_CREDENTIALS from api-1
+  attempt 2: 401 INVALID_CREDENTIALS from api-2
+  ...
+  attempt 5: 401 INVALID_CREDENTIALS from api-1
+  attempt 6: 429 RATE_LIMITED from api-2, Retry-After 785s
+=== 4. Failover: stop api-2, keep sending requests to nginx ===
+  docker compose stop api-2 ...
+  request 1: 200 answered by api-1  (nginx tried: api-1, 4 ms)
+  request 2: 200 answered by api-1  (nginx tried: api-2 then api-1, 2006 ms)
+  request 3: 200 answered by api-1  (nginx tried: api-1, 3 ms)
+  ...
+  docker compose start api-2 ...
+  api-2 is back; nginx is balancing across: api-1, api-2
+```
+
+1. **Round robin.** The `instance` field of `/v1/health` alternates. Every
+   request can go to either server because neither keeps anything in memory
+   that the other needs.
+2. **SSE fan-out.** The stream is held by api-1, the booking is made on
+   api-2, and api-1's stream still gets the new seat count: api-2 publishes
+   to Redis pub/sub, every instance is subscribed and writes to its own
+   streams. Also note the token from one instance works on the other (same
+   `JWT_SECRET`, no server-side session).
+3. **Shared rate limit.** The failed logins alternate between instances
+   but share one Redis counter, so the 6th is `429` wherever it lands. (The
+   client IP the per-IP limits see is the one nginx puts in
+   `X-Forwarded-For`; the instances run with `TRUST_PROXY_HOPS=1`.)
+4. **Failover.** After `docker compose stop api-2` (the app shuts down
+   gracefully on SIGTERM), every request still gets `200` from api-1. One
+   request shows nginx trying api-2 first, failing to connect (up to
+   `proxy_connect_timeout`, 2 s) and retrying on api-1; after that api-2 is
+   left out (`max_fails` / `fail_timeout`). Once api-2 is started again,
+   nginx sends it traffic again.
+
+The demo can run again straight away (a new email for part 3, a new event
+each run; the demo account `lb-demo@example.com` is reused). Each run adds
+one event to your dev data, and the demo user may create 10 events an hour.
+Watch nginx's choices live with `docker compose logs -f nginx`
+(`upstream=` shows the container address that answered).
+
+Stop it, keeping Postgres, Redis and your data running:
+
+```
+docker compose --profile lb stop nginx api-1 api-2
+docker compose --profile lb rm -f nginx api-1 api-2 migrate
+```
+
+(Don't use `docker compose --profile lb down` for this: it stops and
+removes the Postgres and Redis containers too.)
 
 ## Migrations
 
@@ -339,7 +429,7 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 
 | Method and path        | What it does                                                                                          |
 | ---------------------- | ----------------------------------------------------------------------------------------------------- |
-| `GET /v1/health`       | `200 { "db": "ok", "redis": "ok" \| "degraded" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down |
+| `GET /v1/health`       | `200 { "db": "ok", "redis": "ok" \| "degraded", "instance": "api-1" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down. `instance` is the server that answered (`INSTANCE_ID`, else the hostname) |
 | `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }` + refresh cookie + `Location: /v1/me`. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
 | `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
 | `POST /v1/auth/refresh` | Needs the refresh cookie. `200 { accessToken }` + a rotated cookie. `401 UNAUTHENTICATED` (and the cookie is cleared) if it is missing, unknown, expired or reused |

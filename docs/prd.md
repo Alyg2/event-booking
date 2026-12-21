@@ -193,7 +193,7 @@ minimal React front end of five screens.
 | `GET /events/:id/bookings/mine` (added during build) | yes | 200 `{ booking }` (your active booking) or `{ booking: null }`; lets the event page show "Cancel booking" after a reload without putting per-user data in the public event | 400, 401, 404 `EVENT_NOT_FOUND` |
 | `GET /me/bookings?when=upcoming\|past` | yes | 200 `{ data, nextCursor }` (changed during build: items are the booking's fields with the event nested, plus `eventCancelled` and `detailsChanged`) | 400, 401 |
 | `GET /me/events` | yes | 200 `{ data, nextCursor }` | 400, 401 |
-| `GET /health` | – | 200 `{ db: "ok", redis: "ok" \| "degraded" }` | 503 if the database is down |
+| `GET /health` | – | 200 `{ db: "ok", redis: "ok" \| "degraded" }` **(changed during build: also `instance`, the server that answered, for issue 022's load-balanced demo)** | 503 if the database is down |
 
 - Error format everywhere: `{ "error": { "code": "SNAKE_CASE_CODE", "message": "Human readable" } }`. Malformed input that fails a zod schema is 400 `VALIDATION_FAILED`.
 - Pagination: opaque base64url cursor of the sort key; default 20, max 50, `limit > 50` is 400. No total counts. **(changed during build: the cursor is base64url JSON of `{ scope, key }`; timestamp keys keep Postgres's microseconds, produced as text by Postgres.)**
