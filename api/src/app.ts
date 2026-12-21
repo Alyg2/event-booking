@@ -5,6 +5,8 @@ import type { Redis } from "ioredis";
 import type pg from "pg";
 import { authRouter } from "./auth/routes.js";
 import { createAuthService } from "./auth/service.js";
+import { bookingsRouter } from "./bookings/routes.js";
+import { createBookingsService } from "./bookings/service.js";
 import { AppError, errorHandler } from "./errors.js";
 import { eventsRouter } from "./events/routes.js";
 import { createEventsService } from "./events/service.js";
@@ -51,12 +53,14 @@ export function createApp({
 
   const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
   const events = createEventsService({ db });
+  const bookings = createBookingsService({ db });
 
   const v1 = express.Router();
   v1.use(healthRouter({ logger, db, redis }));
   // Rate limits share the app's clock, so tests can move to the next window.
   v1.use(authRouter(auth, { redis, logger, now }));
   v1.use(eventsRouter({ events, auth, now }));
+  v1.use(bookingsRouter({ bookings, auth }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.
   v1.use(() => {
     throw new AppError(404, "NOT_FOUND", "Route not found");

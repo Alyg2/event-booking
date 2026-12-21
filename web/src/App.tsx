@@ -63,7 +63,7 @@ export function App() {
       <main>
         {route.name === "home" && <HomePage />}
         {route.name === "login" && <LoginPage onLoggedIn={handleLoggedIn} />}
-        {route.name === "event" && <EventPage id={route.id} />}
+        {route.name === "event" && <EventPage id={route.id} user={user} />}
         {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}
         {route.name === "notFound" && <NotFoundPage />}
       </main>

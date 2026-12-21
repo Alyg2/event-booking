@@ -1648,3 +1648,216 @@ substitute: read an entry, then answer its questions without looking.
     via `AND version = $n` would turn that into a 409; out of scope.*
 13. Where do live updates and cache invalidation go? *Right after the
     successful UPDATE in `edit`, as in cancel (issues 018, 019).*
+
+## 012 Book a seat
+
+### What was built
+
+- `api/migrations/0004_create_bookings.sql`: the `bookings` table: `id`,
+  `event_id` and `user_id` (foreign keys), `status` (`active` or
+  `cancelled`, default `active`), `created_at`, `cancelled_at`. Named
+  CHECKs: only those two statuses, and "cancelled exactly when
+  `cancelled_at` is set" (same pattern as events). Three indexes:
+  - `bookings_one_active`: a partial unique index on `(event_id, user_id)
+    WHERE status = 'active'`. One active booking per person per event, but
+    cancelled rows don't count, so cancel-then-rebook works (issue 014).
+  - `bookings_event_created_at_id_idx` on `(event_id, created_at, id)`: the
+    attendee list (issue 016) is `WHERE event_id = $1 ORDER BY created_at,
+    id`, so the index already holds the rows in page order.
+  - `bookings_user_id_idx` on `(user_id)`: My bookings (issue 015) is
+    sorted by the *event's* `starts_at`, a column in another table, so no
+    index on bookings can hold that order. This one finds one person's
+    bookings fast; sorting a handful of rows after the join is cheap. Both
+    non-unique indexes also cover their foreign key.
+- `api/src/bookings/service.ts`: the booking service (PRD deep module #3).
+  - `TAKE_SEAT_SQL`: the gate, one conditional `UPDATE events SET
+    seats_booked = seats_booked + 1, version = version + 1, updated_at =
+    now() WHERE id = $1 AND status = 'scheduled' AND starts_at > now() AND
+    seats_booked < total_seats RETURNING ...`.
+  - `book(userId, eventId)`: inside `withTransaction`: take the seat, then
+    `INSERT INTO bookings`. If the UPDATE matches zero rows, one `SELECT`
+    explains why, in this order: missing 404 `EVENT_NOT_FOUND` (the same
+    error events use), 409 `EVENT_CANCELLED`, 409 `EVENT_STARTED`, 409
+    `ALREADY_BOOKED` (you hold one of the seats), 409 `EVENT_FULL`. If the
+    lookup finds nothing wrong (a seat was freed in between), it tries the
+    gate once more, like cancel and edit do. Comments mark where issue 013
+    puts "insert the idempotency key" (first) and "store the response"
+    (last) inside the same transaction, and where 018 publishes after
+    commit.
+  - `mapBookingInsertError(err)`: `23505` on `bookings_one_active` becomes
+    409 `ALREADY_BOOKED`; anything else is left alone (a bug, so a 500).
+  - `getOwn(userId, bookingId)`: `WHERE id = $1 AND user_id = $2`, so "not
+    yours" and "doesn't exist" are the same answer: no row.
+- `api/src/bookings/routes.ts`: `POST /v1/events/:id/bookings` (201 +
+  `Location: /v1/bookings/:id`, body `{ id, eventId, status, createdAt,
+  cancelledAt }`) and `GET /v1/bookings/:id` (owner only, else 404
+  `BOOKING_NOT_FOUND`). Both behind `requireAuth`. Organizers may book
+  their own events.
+- `api/src/app.ts`: builds the bookings service and mounts the router.
+- `api/src/testing/invariants.ts`: `seatCountMismatches(db)`, every event
+  whose `seats_booked` differs from its count of active bookings. `[]`
+  means the invariant holds. For reuse in 013 and 014.
+- `api/src/testing/app.ts`: `useTestApp({ poolMax })` to size the pool; and
+  a fix in `createUser`: it read the shared counter *after* an `await`, so
+  25 users created with `Promise.all` all got the same email. It now takes
+  its number before awaiting (a tiny race condition in the test helper,
+  found by the concurrency test).
+- Tests: `bookings/migration.test.ts` (6), `bookings/book.test.ts` (17),
+  `bookings/concurrency.test.ts` (4), `bookings/errors.test.ts` (3),
+  `web/src/bookings.test.ts` (4).
+- Web: `web/src/bookings.ts` (`Booking` type, `bookEvent`, `isBookable`);
+  `EventPage` gets the `user` and shows "The organizer will see your name
+  and email." with a **Book a seat** button when the event is scheduled,
+  in the future and has seats; "Booking…" while it runs; "You're booked"
+  on success; the API's message on failure ("Could not book: The event is
+  full"); and refetches the event either way so seats left is current.
+  Logged out, it says "Log in to book a seat".
+- README: the two endpoint rows, curl lines and a "booking gate" section.
+
+### Concepts, with examples
+
+- **Race condition and lost update.** Event: 5 seats, 4 booked. Ann and
+  Ben click Book at the same moment. Naive code, two statements:
+  1. Ann: `SELECT seats_booked` → 4. "4 < 5, a seat is free."
+  2. Ben: `SELECT seats_booked` → 4. "4 < 5, a seat is free."
+  3. Ann: `UPDATE events SET seats_booked = 5`, insert booking.
+  4. Ben: `UPDATE events SET seats_booked = 5`, insert booking.
+  Result: six bookings for five seats, and the counter says 5, because
+  Ben's write overwrote Ann's: a **lost update**. Both "checks" were true when they ran; the world changed
+  between check and act (a "time-of-check to time-of-use" gap). Even
+  `SET seats_booked = seats_booked + 1` after a separate SELECT overbooks:
+  the counter is right (6) but the check was stale, and only our CHECK
+  constraint would stop it, with a 500.
+- **The conditional UPDATE is the gate.** Put the check in the write:
+  `... SET seats_booked = seats_booked + 1 WHERE ... AND seats_booked <
+  total_seats`. Same race: Ann's UPDATE finds the row, locks it, sets 5.
+  Ben's UPDATE finds the same row but it's locked, so Ben **waits**. Ann
+  commits. Under READ COMMITTED (Postgres's default) Ben's UPDATE now
+  re-reads the newest committed version of the row and re-checks its
+  WHERE: `5 < 5` is false, so it updates zero rows. Ben gets 409
+  EVENT_FULL. There is no gap: the decision and the change happen under
+  the same lock. The row lock also queues edits (011) and cancels (010) of
+  that event behind the booking.
+- **Why not SERIALIZABLE, or SELECT ... FOR UPDATE?**
+  - `SELECT ... FOR UPDATE` then `UPDATE` also works: the SELECT takes the
+    lock, so the check is fresh. But it's two statements and two round
+    trips where one does, and the rule lives partly in JavaScript, where a
+    future edit can forget the lock.
+  - `SERIALIZABLE` makes Postgres detect any interleaving that couldn't
+    happen one-at-a-time and abort one transaction with error `40001`.
+    Correct, but then *we* must catch and retry every serialization
+    failure, and under a rush for one popular event many transactions
+    abort and retry, wasting work. The single UPDATE needs no retry loop:
+    losers just wait a few milliseconds and get a clean answer.
+  - Trade-off of ours: every booking of one event goes through one row
+    lock, so a single hot event is serialized (thousands per second is
+    still fine; at huge scale you'd shard seats or queue requests).
+- **Transactions and rollback of the counter.** Step 1 adds the seat; step
+  2 inserts the booking. If Ann already holds a booking, the INSERT fails
+  (unique index). Without a transaction, the seat counter would stay +1
+  with no booking behind it: a "phantom" seat that nobody can use. In one
+  transaction, the error makes `withTransaction` send ROLLBACK and the
+  increment, the version bump and the INSERT all vanish. A test checks the
+  event row is byte-for-byte unchanged after a 409 ALREADY_BOOKED.
+- **Partial unique index.** A normal `UNIQUE (event_id, user_id)` would
+  forbid rebooking forever, because the cancelled row stays. `CREATE
+  UNIQUE INDEX ... WHERE status = 'active'` only indexes active rows: Ann
+  can have ten cancelled bookings and one active one for the same event,
+  never two active. The database enforces it even when two of Ann's
+  requests arrive together: the second INSERT waits for the first
+  transaction, then fails with `23505`. We map that by its *name*
+  (`bookings_one_active`), not just the code, so an unrelated unique
+  violation stays a 500.
+- **Denormalized counter and the invariant test.** "Seats left" could be
+  `total_seats - (SELECT count(*) FROM bookings WHERE ...)` on every read.
+  Instead `events.seats_booked` stores the count: reads are one row, and
+  the gate can check it inside one UPDATE. The cost: two places hold the
+  same fact and could drift. So only the booking and cancel-booking
+  transactions change it, and tests assert the invariant "seats_booked =
+  active bookings" with `seatCountMismatches(db)`, a query that lists any
+  event where they differ.
+- **Database clock vs app clock.** "Has it started?" is `starts_at >
+  now()` in SQL. With two API servers whose clocks differ by a few
+  seconds, each would disagree about an event starting at 19:00; the
+  database is one clock for everybody, and it's the clock that wrote
+  `created_at`. Tests never fake it: they write a past `starts_at`
+  (`2020-01-01`) directly.
+- **404 vs 403 for private resources.** Events are public, so "not your
+  event" is a 403 (010). A booking says "Ann is going to the support group
+  on Friday", which is private. If `GET /v1/bookings/12` said 403 to a
+  stranger and 404 for `/bookings/13`, they would learn booking 12 exists
+  and could count bookings. So someone else's booking is 404
+  BOOKING_NOT_FOUND, identical to a missing one; ownership is in the
+  WHERE, so it's one query either way.
+- **Proving concurrency correctness with a test.** A sequential test (book,
+  book, book) can never show a race. Ours fires 25 real HTTP requests at
+  once (`Promise.all`) through the real app into a 20-connection pool, so
+  up to 20 transactions overlap inside Postgres on the same row. It checks
+  exactly 5 x 201, 20 x 409 EVENT_FULL, `seats_booked = 5` and the
+  invariant. A good proof must be able to fail: I removed `AND
+  seats_booked < total_seats` from the UPDATE and re-ran it: the test went
+  red (the 20 losers got 500s from the `seats_booked <= total_seats` CHECK
+  instead of 409s, and the lock-wait test got 500 instead of 409), then put
+  it back. A second, deterministic test holds the row lock in its own
+  transaction, waits until Postgres reports our booking's UPDATE as
+  waiting on a lock (`pg_stat_activity`), commits a full event, and sees
+  the booking come back EVENT_FULL: the "re-check after waiting" behaviour
+  itself, not just its outcome. A twin test rolls back instead, and the
+  waiting booking goes ahead.
+
+### Interview lines
+
+- "Booking is one transaction: a conditional UPDATE that takes the seat
+  only if the event is scheduled, hasn't started and has a seat, then the
+  booking INSERT. The check and the write are one statement, so there's no
+  gap for a race."
+- "Concurrent bookings queue on the event's row lock; under READ COMMITTED
+  each one re-evaluates the WHERE against the committed row after waiting,
+  so the last seat goes to exactly one request."
+- "I chose that over SERIALIZABLE because it needs no retry loop, and over
+  SELECT FOR UPDATE because it's one statement with the rule in SQL."
+- "One active booking per person is a partial unique index; 23505 on that
+  name is 409 ALREADY_BOOKED, and the rollback returns the seat."
+- "seats_booked is a deliberate denormalized counter; a test helper
+  asserts it equals the active bookings after every booking test, and a
+  CHECK constraint is the last line of defence."
+- "The concurrency test sends 25 simultaneous requests for 5 seats through
+  a real pool: exactly 5 win. I checked it goes red if I remove the guard."
+- "Someone else's booking is a 404, not a 403, so existence isn't leaked."
+
+### Explain-back questions
+
+1. Why does "SELECT seats, then UPDATE" overbook? *Both requests can read
+   4 of 5 before either writes; both think a seat is free.*
+2. What does the conditional UPDATE do when the row is locked? *Waits for
+   the other transaction, then re-checks its WHERE on the committed row;
+   if no seat is left it updates zero rows.*
+3. Zero rows updated: how do you know why? *A follow-up SELECT: missing
+   404, cancelled, started, you already hold a seat, full, in that order.*
+4. Why is ALREADY_BOOKED checked before EVENT_FULL? *If you hold the last
+   seat and click again, "full" would wrongly suggest you have no seat.*
+5. The INSERT fails after the UPDATE took a seat. What happens to the
+   counter? *The transaction rolls back; the +1 and the version bump are
+   undone.*
+6. Why a partial unique index and not a plain UNIQUE? *A plain one would
+   block rebooking after cancelling; the partial one only counts active
+   rows.*
+7. Why match 23505 by constraint name? *Only `bookings_one_active` means
+   "already booked"; any other unique violation is a bug (500).*
+8. Why not SERIALIZABLE? *It aborts conflicting transactions (40001) and
+   you must retry; the single UPDATE just waits and answers cleanly.*
+9. Why `now()` in SQL and not `new Date()` in Node? *One clock for all
+   servers, the same one that writes timestamps.*
+10. Someone requests another user's booking. What do they get, and why?
+    *404 BOOKING_NOT_FOUND, same as a missing one; 403 would reveal that it
+    exists.*
+11. How do you know the concurrency test really tests concurrency? *It
+    fires requests in parallel through a 20-connection pool, and it fails
+    when the guard is removed (tried).*
+12. What does `seatCountMismatches` check? *For every event, seats_booked
+    equals the number of active bookings; it lists any that don't.*
+13. Where does idempotency (013) plug in? *Insert the key first and store
+    the 201 response last, inside the same transaction; comments mark
+    both spots.*
+14. Where does the live update (018) go, and why there? *After commit, in
+    `book`; a rolled-back booking must never be announced.*

@@ -23,9 +23,11 @@ export const TEST_PASSWORD = "correct horse battery";
 //
 // Options: trustProxyHops is passed to createApp (default 0). appRedis gives
 // the app a different Redis client than the one used for resets, e.g.
-// unavailableRedis() to test behaviour during a Redis outage.
-export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis } = {}) {
-  const db = new pg.Pool({ connectionString: TEST_DATABASE_URL });
+// unavailableRedis() to test behaviour during a Redis outage. poolMax sets
+// the size of the app's connection pool (pg's default is 10), e.g. 20 for a
+// concurrency test, so that many transactions really overlap in Postgres.
+export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number } = {}) {
+  const db = new pg.Pool({ connectionString: TEST_DATABASE_URL, max: options.poolMax });
   const redis = new Redis(TEST_REDIS_URL);
   const logs: string[] = [];
   const logger = createLogger({ write: (line) => logs.push(line) });
@@ -69,7 +71,10 @@ export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis 
   async function createUser(
     fields: { email?: string; displayName?: string; password?: string } = {},
   ): Promise<{ user: User; accessToken: string; password: string }> {
+    // Taken before any await, so concurrent calls (Promise.all) each get
+    // their own number.
     counter += 1;
+    const n = counter;
     const password = fields.password ?? TEST_PASSWORD;
     const hash =
       fields.password === undefined
@@ -77,7 +82,7 @@ export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis 
         : await bcrypt.hash(password, TEST_BCRYPT_COST);
     const { rows } = await db.query<UserRow>(
       `INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3) RETURNING ${USER_COLUMNS}`,
-      [fields.email ?? `user${counter}@example.com`, hash, fields.displayName ?? `User ${counter}`],
+      [fields.email ?? `user${n}@example.com`, hash, fields.displayName ?? `User ${n}`],
     );
     const row = rows[0];
     if (!row) throw new Error("insert returned no row");

@@ -214,3 +214,26 @@ Nothing for you to set up. Two decisions to confirm:
    same title again returns 200 and bumps `version` (the issue says "every
    edit bumps version"). `detailsChangedAt` is stricter: it only moves when
    `startsAt` or `location` actually differ from the stored value.
+
+## 012 Book a seat
+
+Nothing for you to set up (the new migration runs with `npm run migrate`).
+Decisions to confirm:
+
+1. **Full event + you already hold a seat = `409 ALREADY_BOOKED`**, not
+   `EVENT_FULL`. The PRD's order (seat UPDATE first, then INSERT) would
+   otherwise tell someone who booked the last seat and clicks again that
+   the event is full, as if they had no seat. Only the error lookup after a
+   failed UPDATE changed; the gate itself is exactly the PRD's.
+2. **No body on `POST /v1/events/:id/bookings`.** The user comes from the
+   token and the event from the path. Issue 013 hashes the request for
+   `IDEMPOTENCY_KEY_REUSED`; with no body, the event id is what gets hashed.
+3. **"Do I hold a booking for this event?" is left to issue 014** (it needs
+   it for the "Cancel booking" button). Two small options, pick one there:
+   (a) `GET /v1/events/:id/bookings/mine` returning your active booking or
+   `404 BOOKING_NOT_FOUND`; (b) an `eventId` filter on `GET /v1/me/bookings`
+   (issue 015). (a) is the simplest and reuses the `bookings_one_active`
+   index; neither is in the PRD's API table yet.
+4. `useTestApp` gained a `poolMax` option (the concurrency test uses 20
+   connections), and `createUser` was fixed to give each concurrent call
+   its own email (it read the shared counter after an `await`).

@@ -109,6 +109,10 @@ form h3 {
   white-space: pre-wrap;
 }
 
+.booking {
+  margin-top: 1.5rem;
+}
+
 .badge {
   display: inline-block;
   padding: 0.1rem 0.5rem;

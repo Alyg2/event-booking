@@ -192,6 +192,8 @@ compiled JavaScript.
 | `POST /v1/events/:id/cancel` | Needs a token; organizer only. `200` the cancelled event (`status: "cancelled"`, `cancelledAt` set, `version` + 1). Idempotent: cancelling again is `200` with the same event and no new version. Bookings are untouched. `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event), `404 EVENT_NOT_FOUND`, `409 EVENT_STARTED` |
 | `PATCH /v1/events/:id` | Needs a token; organizer only. API only (no edit screen in v1). Body: any of `title`, `description`, `location`, `startsAt`, `totalSeats` (same limits as create; at least one; any other field is `400`). Only the fields sent change. `200` the updated event; `version` + 1 on every edit; `detailsChangedAt` is set only when `startsAt` or `location` really changes. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `404 EVENT_NOT_FOUND`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 SEATS_BELOW_BOOKED` (`totalSeats` lower than the seats already booked). Last write wins |
 | `GET /v1/me/events`    | Needs a token. Your events, cancelled and past ones included, newest start first (ties by id). Query `limit` (1 to 50, default 20), `cursor`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED` |
+| `POST /v1/events/:id/bookings` | Needs a token. Books one seat for you (no body; organizers may book their own events). `201` booking + `Location: /v1/bookings/:id`. `400 VALIDATION_FAILED` (bad id), `401 UNAUTHENTICATED`, `404 EVENT_NOT_FOUND`, `409 EVENT_FULL`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 ALREADY_BOOKED` (you already hold an active booking for it) |
+| `GET /v1/bookings/:id` | Needs a token; your own bookings only. `200` booking. `401 UNAUTHENTICATED`; `404 BOOKING_NOT_FOUND` for a booking that doesn't exist *or* isn't yours (never 403, so nobody can learn who booked what) |
 
 `user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
 8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
@@ -210,6 +212,9 @@ Every timestamp comes back in UTC (`...Z`); the web app shows it in the
 viewer's own timezone. `status` is `scheduled` or `cancelled`; `version`
 goes up by one on every change to the event.
 
+A booking is `{ id, eventId, status, createdAt, cancelledAt }`; `status` is
+`active` or `cancelled`.
+
 Try it with curl while `npm run dev -w api` is running:
 
 ```sh
@@ -223,8 +228,34 @@ curl -s localhost:3000/v1/events/1
 curl -s localhost:3000/v1/me/events -H "Authorization: Bearer <accessToken>"
 curl -s -X PATCH localhost:3000/v1/events/1 -H "Authorization: Bearer <accessToken>" \
   -H 'Content-Type: application/json' -d '{"location":"The Green Room","totalSeats":60}'
+curl -si -X POST localhost:3000/v1/events/1/bookings -H "Authorization: Bearer <accessToken>"
+curl -s localhost:3000/v1/bookings/1 -H "Authorization: Bearer <accessToken>"
 curl -s -X POST localhost:3000/v1/events/1/cancel -H "Authorization: Bearer <accessToken>"
 ```
+
+### The booking gate (why overbooking is impossible)
+
+Booking runs in one transaction (`api/src/bookings/service.ts`):
+
+1. One conditional `UPDATE events SET seats_booked = seats_booked + 1,
+   version = version + 1 WHERE id = $1 AND status = 'scheduled' AND
+   starts_at > now() AND seats_booked < total_seats`. The check and the
+   change are a single statement. Postgres locks the event row while
+   changing it, so concurrent bookings of the same event queue up, and each
+   one re-checks the `WHERE` against the row as the previous one left it.
+   Zero rows updated means no seat: one lookup says why (404, or 409
+   `EVENT_CANCELLED` / `EVENT_STARTED` / `ALREADY_BOOKED` / `EVENT_FULL`).
+2. `INSERT INTO bookings`. A partial unique index allows one *active*
+   booking per person per event; a second one fails with `23505`, which
+   becomes `409 ALREADY_BOOKED`, and the rollback gives back the seat that
+   step 1 took.
+
+`seats_booked` is a counter kept next to the event so "seats left" is one
+row read; tests check it always equals the number of active bookings. The
+`CHECK (seats_booked <= total_seats)` is the last line of defence. Times
+are compared with the database's clock (`now()`), never the server's. The
+proof is `api/src/bookings/concurrency.test.ts`: 25 users race for 5 seats
+through the real app and a 20-connection pool; exactly 5 win.
 
 ### Lists and pagination
 
