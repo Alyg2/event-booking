@@ -1,9 +1,20 @@
+import { Redis } from "ioredis";
+import pg from "pg";
 import request from "supertest";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
 import { createLogger } from "./logger.js";
 
-const app = createApp({ logger: createLogger({ write: () => {} }) });
+// These tests never touch the database or Redis: neither client connects
+// until it is used.
+const db = new pg.Pool({ connectionString: "postgres://unused@localhost:1/unused" });
+const redis = new Redis({ lazyConnect: true });
+const app = createApp({ logger: createLogger({ write: () => {} }), db, redis });
+
+afterAll(async () => {
+  await db.end();
+  redis.disconnect();
+});
 
 describe("app", () => {
   it("returns a JSON 404 for unknown /v1 routes", async () => {
