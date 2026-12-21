@@ -40,6 +40,11 @@ describe("matchRoute", () => {
     expect(matchRoute("/my-events")).toEqual({ name: "myEvents" });
   });
 
+  it("knows My bookings", () => {
+    expect(matchRoute("/my-bookings")).toEqual({ name: "myBookings" });
+    expect(matchRoute("/my-bookings/")).toEqual({ name: "myBookings" });
+  });
+
   it("falls back to not found", () => {
     expect(matchRoute("/nope")).toEqual({ name: "notFound" });
   });

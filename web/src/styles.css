@@ -126,6 +126,23 @@ form h3 {
   color: #b42318;
 }
 
+.badge-updated {
+  background: #fef4e6;
+  color: #93370d;
+}
+
+/* My bookings: Upcoming / Past. */
+.tabs {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.tab-selected {
+  font-weight: 600;
+  text-decoration: underline;
+}
+
 .event-list {
   list-style: none;
   padding: 0;

@@ -1,5 +1,5 @@
 import { apiRequest, type ApiResult } from "./api";
-import type { PublicEvent } from "./events";
+import type { ListPage, PublicEvent } from "./events";
 
 // What POST /v1/events/:id/bookings and GET /v1/bookings/:id return.
 export type Booking = {
@@ -87,4 +87,42 @@ export function cancelBooking(bookingId: number, fetchFn?: typeof fetch): Promis
 export async function getMyBooking(eventId: number, fetchFn?: typeof fetch): Promise<ApiResult<Booking | null>> {
   const result = await apiRequest<{ booking: Booking | null }>(`/v1/events/${eventId}/bookings/mine`, { fetchFn });
   return result.ok ? { ...result, data: result.data.booking } : result;
+}
+
+// One row of GET /v1/me/bookings: the booking, a summary of its event, and
+// two labels the server worked out when it read the list.
+export type MyBooking = {
+  id: number;
+  status: "active" | "cancelled";
+  createdAt: string;
+  cancelledAt: string | null;
+  event: { id: number; title: string; startsAt: string; location: string; status: "scheduled" | "cancelled" };
+  // The organizer cancelled the event.
+  eventCancelled: boolean;
+  // The event's time or location changed after this booking was made.
+  detailsChanged: boolean;
+};
+
+// The two tabs of My bookings. Each has its own cursor: the server refuses
+// a cursor from one tab on the other.
+export type BookingsTab = "upcoming" | "past";
+
+// GET /v1/me/bookings?when=...: one page of my bookings for one tab.
+// null = the first page; otherwise the nextCursor of the page before.
+export function listMyBookings(
+  when: BookingsTab,
+  cursor: string | null,
+  fetchFn?: typeof fetch,
+): Promise<ApiResult<ListPage<MyBooking>>> {
+  const query = cursor === null ? `?when=${when}` : `?when=${when}&cursor=${encodeURIComponent(cursor)}`;
+  return apiRequest<ListPage<MyBooking>>(`/v1/me/bookings${query}`, { fetchFn });
+}
+
+// The badges shown next to a booking in My bookings, in display order.
+export function myBookingLabels(item: MyBooking): string[] {
+  const labels: string[] = [];
+  if (item.status === "cancelled") labels.push("Booking cancelled");
+  if (item.eventCancelled) labels.push("Event cancelled");
+  if (item.detailsChanged) labels.push("Updated");
+  return labels;
 }

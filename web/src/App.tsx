@@ -4,6 +4,7 @@ import { Link, usePath } from "./Link";
 import { EventPage } from "./pages/EventPage";
 import { HomePage } from "./pages/HomePage";
 import { LoginPage } from "./pages/LoginPage";
+import { MyBookingsPage } from "./pages/MyBookingsPage";
 import { MyEventsPage } from "./pages/MyEventsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { matchRoute, navigate } from "./router";
@@ -49,6 +50,7 @@ export function App() {
         <nav>
           {user ? (
             <>
+              <Link to="/my-bookings">My bookings</Link>
               <Link to="/my-events">My events</Link>
               <span>Logged in as {user.displayName}</span>
               <button type="button" onClick={() => void handleLogOut()}>
@@ -65,6 +67,7 @@ export function App() {
         {route.name === "login" && <LoginPage onLoggedIn={handleLoggedIn} />}
         {route.name === "event" && <EventPage id={route.id} user={user} />}
         {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}
+        {route.name === "myBookings" && <MyBookingsPage user={user} sessionChecked={sessionChecked} />}
         {route.name === "notFound" && <NotFoundPage />}
       </main>
     </>

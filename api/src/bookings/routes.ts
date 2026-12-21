@@ -5,6 +5,7 @@ import type { AuthService } from "../auth/service.js";
 import { eventIdSchema } from "../events/schemas.js";
 import { parse } from "../validation.js";
 import { bookingFingerprint, parseIdempotencyKey } from "./idempotency.js";
+import { listMyBookingsQuerySchema } from "./schemas.js";
 import { bookingNotFound, type BookingsService } from "./service.js";
 
 // A booking id has the same shape as an event id: a positive int4.
@@ -65,6 +66,14 @@ export function bookingsRouter({ bookings, auth }: { bookings: BookingsService; 
   router.get("/events/:id/bookings/mine", requireAuth(auth), async (req, res) => {
     const booking = await bookings.activeForEvent(userIdOf(req), parse(eventIdSchema, req.params.id));
     res.json({ booking });
+  });
+
+  // My bookings: ?when=upcoming (default) or past, cursor paging. Always
+  // the caller's own bookings: the user id comes from the token, and the
+  // query has no user parameter at all. 200 { data, nextCursor }; 400
+  // VALIDATION_FAILED / INVALID_CURSOR, 401.
+  router.get("/me/bookings", requireAuth(auth), async (req, res) => {
+    res.json(await bookings.listMine(userIdOf(req), parse(listMyBookingsQuerySchema, req.query)));
   });
 
   return router;

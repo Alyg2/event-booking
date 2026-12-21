@@ -29,12 +29,13 @@ export function matchPath(pattern: string, path: string): Params | null {
   return params;
 }
 
-// The screens. Later issues add my bookings here.
+// The screens.
 export type Route =
   | { name: "home" }
   | { name: "login" }
   | { name: "event"; id: string }
   | { name: "myEvents" }
+  | { name: "myBookings" }
   | { name: "notFound" };
 
 export function matchRoute(path: string): Route {
@@ -43,6 +44,7 @@ export function matchRoute(path: string): Route {
   const event = matchPath("/events/:id", path);
   if (event?.id) return { name: "event", id: event.id };
   if (matchPath("/my-events", path)) return { name: "myEvents" };
+  if (matchPath("/my-bookings", path)) return { name: "myBookings" };
   return { name: "notFound" };
 }
 

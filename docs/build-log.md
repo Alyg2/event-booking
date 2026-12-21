@@ -2242,3 +2242,193 @@ substitute: read an entry, then answer its questions without looking.
     they need a new key.*
 15. Where will the live update (018) be published? *After commit, and only
     when this request actually changed the row; never for a repeat.*
+
+## 015 My bookings page
+
+### What was built
+
+- `api/src/bookings/schemas.ts` (new): `listMyBookingsQuerySchema`, the
+  query of `GET /v1/me/bookings`: `when` is `"upcoming"` (the default) or
+  `"past"`, anything else is `400 VALIDATION_FAILED`; plus the shared
+  `limit` (1 to 50, default 20) and an optional `cursor`.
+- `api/src/bookings/service.ts`:
+  - `MyBooking`, the shape of one item: the booking's `id`, `status`,
+    `createdAt`, `cancelledAt`; an `event` summary (`id`, `title`,
+    `startsAt`, `location`, `status`); and two labels, `eventCancelled`
+    and `detailsChanged`.
+  - `myBookingsScope(userId, when)`: the cursor scope,
+    `["me/bookings", 7, "past"]`. It holds the user AND the tab.
+  - `myBookingsPageQuery(userId, when, after, limit)`: the SQL for one
+    page. `bookings JOIN events`, `WHERE b.user_id = $1` (from the token),
+    the tab's range (`starts_at > now()` or `<= now()`), the keyset
+    condition after the cursor, `ORDER BY` and `LIMIT limit + 1`. The two
+    labels are computed right in the SELECT. Exported so a test can
+    `EXPLAIN` the exact SQL the service runs.
+  - `listMine(userId, query)`: decode the cursor (with the scope for this
+    user and tab), run the page query, hand rows to the shared `buildPage`.
+- `api/src/bookings/routes.ts`: `GET /v1/me/bookings`, behind
+  `requireAuth`. There is no user parameter in the URL at all: the list is
+  always the token's user.
+- No migration. The existing `bookings_user_id_idx` is used (see "index
+  limits" below for why no better index exists without changing the
+  schema).
+- `api/src/bookings/mine.test.ts` (14 tests, real Postgres): 401; the exact
+  item shape; upcoming is the default and includes cancelled bookings,
+  soonest first; past is most recent first; bad `when` is 400; ties broken
+  by booking id ascending in both tabs (including the same event booked,
+  cancelled and booked again); paging through everything exactly once at
+  limits 1, 2, 3 with starts_at values that differ only in microseconds;
+  page size default and cap; someone else's bookings never appear; cursors
+  from the other tab, another user, My events or garbage are all `400
+  INVALID_CURSOR`; the "Event cancelled" label; `detailsChanged` true after
+  a location or time edit made after booking; false when the edit came
+  before the booking, or only touched title/description; and an `EXPLAIN`
+  check that the query uses `bookings_user_id_idx`. Events with past
+  `starts_at` are written straight into the table (no sleeping, no fake
+  clock). The edits and some bookings go through the real endpoints, so
+  the timestamps come from the database clock in the real order. An
+  `afterEach` checks the seat counter invariant still holds.
+- `web/src/bookings.ts`: the `MyBooking` type, `listMyBookings(when,
+  cursor)` and `myBookingLabels(item)`, which turns an item into the
+  badges to show, in order: "Booking cancelled", "Event cancelled",
+  "Updated". 2 + 2 new unit tests (with the router test).
+- `web/src/router.ts`: the `/my-bookings` route. `web/src/App.tsx`: the
+  route and a "My bookings" header link when logged in.
+- `web/src/pages/MyBookingsPage.tsx` (new): Upcoming and Past tabs; each
+  tab is its own list component (`key={tab}`), so switching tabs starts
+  that tab from its first page with its own cursor. Each item: the event
+  title linking to the event page, the badges, the date in the viewer's
+  timezone and the location; Load more at the bottom.
+- `web/src/styles.css`: an orange "Updated" badge and the tab buttons.
+- README: the API row and a curl line.
+
+### Concepts, with examples
+
+- **Keyset pagination over a join.** The rows are bookings, but the sort
+  key comes from the joined event: `(e.starts_at, b.id)`. The cursor
+  stores exactly that pair from the last row of the page, e.g.
+  `{ startsAt: "2030-01-01T10:00:00.000001Z", id: 41 }` (41 is the
+  booking id). The next page is "rows after that pair". The tiebreaker has
+  to be unique per *row of the list*, so it's the booking id, not the event
+  id: Ann can have two bookings of the same event (one cancelled, one
+  active), same `starts_at`, and only the booking id tells them apart. If
+  we broke ties by event id, both rows would have the same key, and a page
+  ending between them would skip or repeat one.
+- **Mixed sort directions (the past tab).** Past is `starts_at DESC,
+  b.id ASC`. A row comparison `(a, b) < (x, y)` only works when both
+  columns go the same way, so "after the cursor" is written out, like 010:
+  `e.starts_at <= x AND (e.starts_at < x OR b.id > y)`, i.e. "an earlier
+  start, or the same start and a bigger booking id". The upcoming tab goes
+  ASC/ASC, so it can use the compact `(e.starts_at, b.id) > (x, y)`.
+- **Filter-scoped cursors, and why mixing would be wrong.** The scope
+  `["me/bookings", userId, when]` is inside the cursor. Take an upcoming
+  cursor `{ startsAt: 2030-01-02, id: 9 }` and send it to the past tab:
+  the past query would look for "started events earlier than 2030-01-02",
+  which is *every* past booking, so you'd get page 1 again, labelled as if
+  it were page 2. Worse with the user: Bob's cursor in Ann's list would
+  start Ann's list at a spot in Bob's. Nothing private leaks (the WHERE
+  still says `user_id = Ann`), but the page would be nonsense. So a wrong
+  cursor is a loud `400 INVALID_CURSOR`, not a quiet wrong answer.
+- **Deriving labels at read time vs storing flags.** We could have a
+  `bookings.details_changed` column and set it on every booking when the
+  organizer edits the event. That's a write to N booking rows on every
+  edit, and it can drift (forget one code path and the flag is wrong
+  forever). Instead the SELECT computes it each time:
+  `COALESCE(e.details_changed_at > b.created_at, false)`, and
+  `eventCancelled` is just `e.status = 'cancelled'`. One source of truth
+  (the event row), nothing to keep in sync, and the cost is one comparison
+  per row we already read.
+- **`details_changed_at > created_at`, and why typo fixes don't trigger
+  it.** The event edit (011) only moves `details_changed_at` when the
+  location or start time really changes (compared with `IS DISTINCT
+  FROM`), never for title or description. So for one booking:
+  - Booked at 10:00, organizer moves the venue at 11:00:
+    `11:00 > 10:00` -> "Updated". You need to know.
+  - Venue moved at 09:00, you booked at 10:00: `09:00 > 10:00` is false.
+    You booked the event as it already was; nothing changed *for you*.
+  - Booked at 10:00, organizer fixes "Jaz night" -> "Jazz night" at 11:00:
+    `details_changed_at` didn't move (still NULL), so no label. A typo fix
+    doesn't change where you need to be or when.
+  - Never changed: `details_changed_at` is NULL, `NULL > x` is NULL,
+    `COALESCE(..., false)` makes it false.
+- **Index limits with ORDER BY on a joined column.** A B-tree index can
+  only hand back rows in order for columns of *its own* table. Our sort
+  column, `starts_at`, lives in `events`; the filter column, `user_id`,
+  lives in `bookings`. No single index covers both, so Postgres does: find
+  this user's bookings with `bookings_user_id_idx`, join each to its event
+  by primary key, filter by the tab, then **sort** them and take the first
+  `limit + 1`. The sort happens on every page and covers all of this
+  user's bookings in that tab, so deep pages don't get cheaper the way
+  they do on the public list. That's fine here: one person has a handful
+  or a few hundred bookings. At 100x (users with thousands of bookings),
+  I'd denormalize: copy `starts_at` onto `bookings` (updated in the same
+  transaction as an event's time edit), add an index on `(user_id,
+  starts_at, id)`, and the keyset could jump straight to the page with no
+  sort. The cost is a second copy of `starts_at` that has to be kept in
+  step, so I wouldn't do it before it's needed. The `EXPLAIN` test checks
+  the part we can promise: the user's rows are found by index, not by
+  reading every booking.
+- **Users only see their own data: authorization in the WHERE clause.**
+  The route has no `?userId=` to tamper with; the service gets the id from
+  the token and the SQL says `WHERE b.user_id = $1`. There's no "fetch,
+  then check the owner in JavaScript" step that could be forgotten, and
+  someone else's booking can't appear because it never matches the query.
+  This also keeps user story 33 (nobody but the organizer sees that I
+  booked): the only other place bookings are listed is the organizer's
+  attendee list (016).
+- **"Now" from the database.** The tab boundary is `starts_at > now()` in
+  SQL, so the app server's clock can't disagree with the database's. A
+  booking can move from Upcoming to Past between two Load more clicks;
+  that's correct (the event started) and the cursor stays valid.
+
+### Interview lines
+
+- "My bookings is keyset-paginated over a join: the sort key is the
+  event's start time plus the booking id, because the booking id is what's
+  unique per row of this list."
+- "The cursor is scoped to the user and the tab, so an Upcoming cursor on
+  the Past tab is a 400, never a page of the wrong list."
+- "'Event cancelled' and 'Updated' are computed in the SELECT, not stored.
+  'Updated' is `details_changed_at > booking.created_at`, and only time or
+  location edits move `details_changed_at`, so typo fixes don't alarm
+  anyone."
+- "I was honest about the index: the sort column is in another table, so
+  Postgres finds the user's bookings by index and sorts them. Fine per
+  user; at 100x I'd denormalize starts_at onto bookings and index
+  (user_id, starts_at, id)."
+- "Authorization is in the WHERE clause: the user id comes from the token
+  and there's no parameter to ask for anyone else's list."
+
+### Explain-back questions
+
+1. Why is the tiebreaker the booking id, not the event id? *One user can
+   have two bookings of the same event (cancelled and active); only the
+   booking id is unique per row.*
+2. Why is the past tab's keyset condition written out instead of `(a, b) <
+   (x, y)`? *It sorts starts_at DESC but id ASC; a row comparison needs
+   both in the same direction.*
+3. What would happen if the past tab accepted an upcoming cursor? *It
+   would start from a meaningless point (usually "everything"), showing
+   page 1 again as if it were page 2. So it's 400 INVALID_CURSOR.*
+4. What's in the cursor scope? *`["me/bookings", userId, when]`.*
+5. Booked at 10:00, venue moved at 09:00. Is it "Updated"? *No: 09:00 is
+   not after 10:00; you booked the event as it already was.*
+6. Booked, then the title changed. "Updated"? *No: title edits don't set
+   details_changed_at.*
+7. Why compute the labels at read time? *One source of truth (the event
+   row), no N-row writes on each edit, nothing to drift.*
+8. Why COALESCE in the detailsChanged expression? *details_changed_at is
+   NULL if never changed, and NULL > x is NULL; COALESCE makes it false.*
+9. Which index does the query use, and what can't it do? *bookings_user_id_idx
+   finds the user's rows; it can't give them in starts_at order, so
+   Postgres sorts them.*
+10. What would you change at 100x? *Copy starts_at onto bookings, keep it
+    in step on event edits, index (user_id, starts_at, id).*
+11. How do you make sure Bob never sees Ann's bookings? *`WHERE b.user_id =
+    $1` with the id from the token; no user parameter exists.*
+12. Are cancelled bookings listed? *Yes, in both tabs, with a "Booking
+    cancelled" badge.*
+13. Why `when=all` is a 400 instead of showing upcoming? *A typo should be
+    an error the client notices, not a silently different list.*
+14. Whose clock decides upcoming vs past? *The database's (`now()` in the
+    query).*

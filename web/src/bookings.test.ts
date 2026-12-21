@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { bookEvent, bookingAction, cancelBooking, createBooker, getMyBooking, isBookable, type Booking } from "./bookings";
+import {
+  bookEvent,
+  bookingAction,
+  cancelBooking,
+  createBooker,
+  getMyBooking,
+  isBookable,
+  listMyBookings,
+  myBookingLabels,
+  type Booking,
+  type MyBooking,
+} from "./bookings";
 import type { PublicEvent } from "./events";
 
 const event: PublicEvent = {
@@ -205,5 +216,48 @@ describe("getMyBooking", () => {
     expect(await getMyBooking(7, fetchFn)).toEqual({ ok: true, status: 200, data: activeBooking });
     expect(await getMyBooking(7, fetchFn)).toEqual({ ok: true, status: 200, data: null });
     expect(urls).toEqual(["/v1/events/7/bookings/mine", "/v1/events/7/bookings/mine"]);
+  });
+});
+
+const myBooking: MyBooking = {
+  id: 3,
+  status: "active",
+  createdAt: "2029-06-01T00:00:00.000Z",
+  cancelledAt: null,
+  event: { id: 7, title: "Gig", startsAt: "2030-01-01T19:00:00.000Z", location: "Hall", status: "scheduled" },
+  eventCancelled: false,
+  detailsChanged: false,
+};
+
+describe("listMyBookings", () => {
+  it("GETs /v1/me/bookings with the tab, and the cursor URL-encoded when there is one", async () => {
+    const urls: string[] = [];
+    const fetchFn: typeof fetch = async (input) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ data: [myBooking], nextCursor: null }), { status: 200 });
+    };
+
+    const result = await listMyBookings("upcoming", null, fetchFn);
+    await listMyBookings("past", "a+b/c=", fetchFn);
+
+    expect(urls).toEqual(["/v1/me/bookings?when=upcoming", "/v1/me/bookings?when=past&cursor=a%2Bb%2Fc%3D"]);
+    expect(result).toEqual({ ok: true, status: 200, data: { data: [myBooking], nextCursor: null } });
+  });
+});
+
+describe("myBookingLabels", () => {
+  it("is empty for an active booking of an unchanged, scheduled event", () => {
+    expect(myBookingLabels(myBooking)).toEqual([]);
+  });
+
+  it("says Event cancelled, Updated and Booking cancelled when they apply", () => {
+    expect(myBookingLabels({ ...myBooking, eventCancelled: true })).toEqual(["Event cancelled"]);
+    expect(myBookingLabels({ ...myBooking, detailsChanged: true })).toEqual(["Updated"]);
+    expect(myBookingLabels({ ...myBooking, status: "cancelled", cancelledAt: "2029-06-02T00:00:00.000Z" })).toEqual([
+      "Booking cancelled",
+    ]);
+    expect(
+      myBookingLabels({ ...myBooking, status: "cancelled", eventCancelled: true, detailsChanged: true }),
+    ).toEqual(["Booking cancelled", "Event cancelled", "Updated"]);
   });
 });

@@ -1,8 +1,11 @@
 import type pg from "pg";
 import { AppError } from "../errors.js";
+import { cursorKeySchema, type CursorKey } from "../events/schemas.js";
 import { eventNotFound } from "../events/service.js";
+import { buildPage, decodeCursor, type Page } from "../pagination.js";
 import { isUniqueViolation } from "../pg-errors.js";
 import { withTransaction } from "../transaction.js";
+import type { BookingsWhen, ListMyBookingsQuery } from "./schemas.js";
 
 // What the owner of a booking sees. Timestamps are ISO 8601 UTC strings.
 export type Booking = {
@@ -36,6 +39,123 @@ function toBooking(row: BookingRow): Booking {
 // The one 404 for bookings. Used for "doesn't exist" AND "not yours", so a
 // stranger can't tell the two apart (a 403 would confirm the booking exists).
 export const bookingNotFound = () => new AppError(404, "BOOKING_NOT_FOUND", "Booking not found");
+
+// One row of My bookings: the booking, a short summary of its event, and
+// two labels worked out when the list is read (never stored):
+// - eventCancelled: the organizer cancelled the event.
+// - detailsChanged: the event's time or location changed AFTER this
+//   booking was made (details_changed_at > the booking's created_at). A
+//   title or description edit doesn't set details_changed_at (issue 011),
+//   so a typo fix never shows "Updated".
+export type MyBooking = {
+  id: number;
+  status: "active" | "cancelled";
+  createdAt: string;
+  cancelledAt: string | null;
+  event: { id: number; title: string; startsAt: string; location: string; status: "scheduled" | "cancelled" };
+  eventCancelled: boolean;
+  detailsChanged: boolean;
+};
+
+type MyBookingRow = {
+  id: number;
+  status: "active" | "cancelled";
+  created_at: Date;
+  cancelled_at: Date | null;
+  event_id: number;
+  title: string;
+  starts_at: Date;
+  location: string;
+  event_status: "scheduled" | "cancelled";
+  details_changed: boolean;
+  // The event's starts_at as text with all six microsecond digits, for the
+  // cursor only (the same pattern as PUBLIC_EVENT_SELECT's starts_at_key).
+  starts_at_key: string;
+};
+
+function toMyBooking(row: MyBookingRow): MyBooking {
+  return {
+    id: row.id,
+    status: row.status,
+    createdAt: row.created_at.toISOString(),
+    cancelledAt: row.cancelled_at ? row.cancelled_at.toISOString() : null,
+    event: {
+      id: row.event_id,
+      title: row.title,
+      startsAt: row.starts_at.toISOString(),
+      location: row.location,
+      status: row.event_status,
+    },
+    eventCancelled: row.event_status === "cancelled",
+    detailsChanged: row.details_changed,
+  };
+}
+
+// A My bookings cursor belongs to one user AND one tab:
+// ["me/bookings", 7, "past"]. The two tabs sort in opposite directions and
+// cover different rows, so an upcoming cursor used on the past tab would
+// start from a meaningless spot; it's refused with INVALID_CURSOR instead.
+export function myBookingsScope(userId: number, when: BookingsWhen): string {
+  return JSON.stringify(["me/bookings", userId, when]);
+}
+
+// One page of My bookings. Exported so a test can EXPLAIN the exact SQL.
+//
+// Authorization is in the WHERE: b.user_id = $1, the id from the token.
+// There is no way to ask for someone else's list.
+//
+// - upcoming: starts_at > now(), ORDER BY starts_at ASC, booking id ASC.
+//   Both columns go the same way, so "after the cursor" is one row-value
+//   comparison: (e.starts_at, b.id) > (x, y).
+// - past: starts_at <= now(), ORDER BY starts_at DESC, booking id ASC
+//   (the PRD's "(starts_at DESC, booking id)"; ties go up, as in My
+//   events). Mixed directions can't use a row comparison, so it is spelled
+//   out as in 010: an earlier start, or the same start and a bigger id.
+//
+// "Now" is the database's clock, read once per statement, so one page
+// never disagrees with itself about what has started.
+//
+// Indexes: bookings_user_id_idx finds this user's bookings; each one joins
+// to its event by primary key. The sort column, starts_at, lives in
+// events, so no single index can hand rows back already in order: Postgres
+// sorts this user's rows (a handful, or a few hundred) on every page. Fine
+// at this scale; see the build log for what to do at 100x.
+export function myBookingsPageQuery(
+  userId: number,
+  when: BookingsWhen,
+  after: CursorKey | null,
+  limit: number,
+): { text: string; values: unknown[] } {
+  const values: unknown[] = [userId];
+  let keyset = "";
+  if (after) {
+    values.push(after.startsAt, after.id);
+    keyset =
+      when === "upcoming"
+        ? "AND (e.starts_at, b.id) > ($2::timestamptz, $3)"
+        : `AND e.starts_at <= $2::timestamptz
+           AND (e.starts_at < $2::timestamptz OR b.id > $3)`;
+  }
+  values.push(limit + 1);
+  // Fixed SQL text chosen by `when` (already checked by zod to be one of
+  // two values); every value still travels as a $n parameter.
+  const range = when === "upcoming" ? "e.starts_at > now()" : "e.starts_at <= now()";
+  const order = when === "upcoming" ? "e.starts_at ASC, b.id ASC" : "e.starts_at DESC, b.id ASC";
+  return {
+    // details_changed_at is NULL until the first time/location edit, and
+    // NULL > x is NULL, so COALESCE turns "never changed" into false.
+    text: `SELECT b.id, b.status, b.created_at, b.cancelled_at,
+                  e.id AS event_id, e.title, e.starts_at, e.location, e.status AS event_status,
+                  COALESCE(e.details_changed_at > b.created_at, false) AS details_changed,
+                  to_char(e.starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS starts_at_key
+           FROM bookings b
+           JOIN events e ON e.id = b.event_id
+           WHERE b.user_id = $1 AND ${range} ${keyset}
+           ORDER BY ${order}
+           LIMIT $${values.length}`,
+    values,
+  };
+}
 
 // The booking INSERT can fail on the partial unique index "one active
 // booking per person per event": that's the user booking twice, a 409. Any
@@ -90,6 +210,9 @@ export type BookingsService = {
   // userId's ACTIVE booking for eventId, or null if they hold none.
   // Throws AppError 404 EVENT_NOT_FOUND if the event doesn't exist.
   activeForEvent(userId: number, eventId: number): Promise<Booking | null>;
+  // userId's bookings (active and cancelled) for upcoming or past events,
+  // one page at a time. Throws AppError 400 INVALID_CURSOR.
+  listMine(userId: number, query: ListMyBookingsQuery): Promise<Page<MyBooking>>;
 };
 
 export function createBookingsService({ db }: { db: pg.Pool }): BookingsService {
@@ -329,6 +452,20 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
       if (!row) throw eventNotFound();
       if (row.id === null || row.event_id === null || row.status === null || row.created_at === null) return null;
       return toBooking({ ...row, id: row.id, event_id: row.event_id, status: row.status, created_at: row.created_at });
+    },
+
+    async listMine(userId, query) {
+      const scope = myBookingsScope(userId, query.when);
+      const after = query.cursor === undefined ? null : decodeCursor(query.cursor, scope, cursorKeySchema);
+      const { text, values } = myBookingsPageQuery(userId, query.when, after, query.limit);
+      const { rows } = await db.query<MyBookingRow>(text, values);
+      return buildPage({
+        rows,
+        limit: query.limit,
+        scope,
+        toItem: toMyBooking,
+        keyOf: (row): CursorKey => ({ startsAt: row.starts_at_key, id: row.id }),
+      });
     },
   };
 }

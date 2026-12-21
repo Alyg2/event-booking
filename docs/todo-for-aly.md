@@ -291,3 +291,26 @@ Nothing for you to set up (no migration). Decisions to confirm:
 5. No component test for the page (that would need @testing-library/react,
    not on the approved list); the decision logic is in `bookingAction`,
    which is unit-tested.
+
+## 015 My bookings page
+
+Nothing to set up. Decisions to confirm (say if you want any changed):
+
+1. **Item shape**: booking fields at the top level (`id` is the booking id),
+   the event summary nested under `event`, plus `eventCancelled` and
+   `detailsChanged`. The other option was `{ booking: {...}, event: {...} }`;
+   flat is simpler for the client (Load more de-duplicates by `item.id`).
+2. **Past tab tiebreak is booking id ascending** (`starts_at DESC, b.id ASC`),
+   the same reading of the PRD as My events in 010.
+3. **No new index.** The sort column (`events.starts_at`) is in another
+   table, so no index on `bookings` can return rows in order; Postgres
+   finds the user's rows with `bookings_user_id_idx` and sorts them. Fine
+   for one person's bookings. At 100x, copy `starts_at` onto `bookings`
+   (kept in step by the event edit) and index `(user_id, starts_at, id)`.
+4. **A cancelled booking shows a "Booking cancelled" badge** (the
+   acceptance criteria only name "Event cancelled" and "Updated"; the
+   coordinator's brief asked for the booking's cancelled status to show).
+
+To try it: book something, then
+`curl -s "localhost:3000/v1/me/bookings?when=upcoming" -H "Authorization: Bearer <token>"`,
+or log in and open /my-bookings.
