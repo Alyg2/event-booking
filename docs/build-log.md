@@ -2611,3 +2611,118 @@ cancelled and past events. Noted in docs/todo-for-aly.md to confirm.
     INVALID_CURSOR: the scope is ["events/attendees", 11].*
 13. Why load attendees only on "Show attendees"? *Most visits don't need
     them; loading every event's list up front would be one query per event.*
+
+## 017 Rate limit booking and event creation
+
+### What was built
+
+- `api/src/bookings/routes.ts`: a `booking-user` limiter, 10 requests per
+  minute, made with the same `rateLimit(...)` factory as the auth limits
+  from 007. Its key function is `String(userIdOf(req))`: the user id from
+  the access token. It sits in the route's middleware list *after*
+  `requireAuth(auth)` and *before* the handler:
+  `router.post("/events/:id/bookings", requireAuth(auth), bookingPerUser, handler)`.
+  The router now takes `limits` (Redis, logger, clock) as a dependency.
+- `api/src/events/routes.ts`: an `event-create-user` limiter, 10 per hour,
+  same pattern, on `POST /v1/events`.
+- `api/src/app.ts`: builds the `limits` object once (`{ redis, logger, now }`)
+  and passes it to the auth, events and bookings routers, so all limits use
+  the app's clock (tests move it with `setNow`).
+- `api/src/user-rate-limits.test.ts` (new, 9 tests): 11th booking request in
+  a minute is 429 with the right `Retry-After` and takes no seat; the next
+  minute works again; failures and idempotent replays count; two users have
+  separate buckets; requests with a bad token are 401 and don't count; the
+  11th event in an hour is 429 (and no 11th row is stored), the next hour
+  works; invalid (400) create requests count; no warning while Redis is up;
+  with Redis down both routes still work and each limiter logs one warning.
+- `api/src/bookings/cancel.test.ts`: the "cancel and rebook at the same
+  moment" test runs 10 rounds of up to 2 booking requests for one user,
+  which is more than 10 a minute. It now moves the app clock one minute per
+  round, so each round lands in a fresh window. Nothing it checks changed;
+  it's still a test about locking, not about the limit. (No other test
+  makes more than 10 bookings or events per user through the API: the
+  list/paging tests already insert rows straight into the database.)
+- `web/src/api.ts`: `rateLimitMessage(retryAfter)` turns the header into
+  "Too many requests, try again in 40 seconds." (or "in 2 minutes", or "in
+  a moment" if the header is missing or not whole seconds). `apiRequest`
+  uses it for every `RATE_LIMITED` error, so the Book button ("Could not
+  book: Too many requests, try again in 40 seconds.") and the create-event
+  form show it without page-specific code. Login gets it for free.
+- `web/src/api.test.ts`: 4 tests for the message logic and the 429 path.
+- README rate-limit table, `docs/design.md` (who counts, replays count).
+
+### Concepts, with examples
+
+- **Keying by user vs by IP.** Before login, the only thing we know about a
+  caller is their IP, so sign-up and login are per IP. After login we know
+  exactly who they are, and the user id is a better key: a whole office
+  behind one IP (NAT) doesn't share one booking budget, and one person
+  can't dodge the limit by switching from Wi-Fi to 4G. Example: Sam and Lee
+  on the same café Wi-Fi each get 10 bookings a minute.
+- **Where the limiter sits in the chain.** Express runs middleware left to
+  right: `requireAuth` → limiter → handler. The limiter needs the user id,
+  which only exists after `requireAuth`. Bonus: a flood of requests with no
+  or bad tokens is rejected with 401 before it touches Redis or anyone's
+  counter, so nobody can burn your budget without your token. The limiter
+  still runs *before* the handler, so a refused request never reaches the
+  booking transaction (the test checks `seats_booked` stays 0).
+- **Limits as abuse control on a public demo.** There's no admin role to
+  delete spam. The event limit (10 an hour) bounds what one account can do
+  until the nightly reset; the booking limit (10 a minute) stops a script
+  from hammering the booking transaction. Not a complete defence (someone
+  can sign up more accounts, which is itself limited to 5 per IP an hour),
+  but it turns "unbounded" into "small and bounded".
+- **Rate limiting vs idempotent retries.** Decision: every request counts,
+  replays too. A replay with the same `Idempotency-Key` is cheap (one
+  SELECT) but still a request; a client that retries 11 times in a minute
+  is buggy or abusive either way. The web app only retries on a click after
+  a network error, so a real person never gets near 10. If a replay *is*
+  refused with 429, nothing is lost: the booking already exists and the
+  next retry after `Retry-After` gets the stored 201.
+- **Showing Retry-After to users.** The API's message is deliberately
+  generic ("try again later"); the header carries the exact number. The web
+  app reads it and says "try again in 40 seconds", which is more useful
+  than "something went wrong" and stops people clicking repeatedly. It's
+  done once, in the fetch wrapper, so every screen benefits.
+- **Fail open (reused).** With Redis down both routes still work and each
+  limiter logs one warning a minute. Booking correctness never depended on
+  Redis: Postgres's transaction stops overbooking either way.
+
+### Interview lines
+
+- "After login I rate-limit by user id, not IP: it's the identity I trust,
+  it's fair to people behind shared IPs, and switching networks doesn't
+  reset it."
+- "The limiter is middleware after authentication, so unauthenticated
+  floods are 401s that never touch a user's counter, and before the
+  handler, so a 429 never reaches the database transaction."
+- "Idempotent replays count toward the limit. Idempotency makes retries
+  safe; rate limiting makes them bounded. They solve different problems."
+- "The client turns Retry-After into 'try again in 40 seconds' in one place,
+  the fetch wrapper."
+
+### Explain-back questions
+
+1. Why per user and not per IP for booking? *We know who they are after
+   auth; shared IPs (NAT) would otherwise share one budget, and switching
+   networks would reset it.*
+2. Why must the limiter come after `requireAuth`? *Its key is the user id,
+   which `requireAuth` sets. Also, bad-token requests get 401 without
+   counting.*
+3. Why before the handler? *So a refused request never starts the booking
+   transaction.*
+4. Does a replay with the same Idempotency-Key count? *Yes, every request
+   counts. If it's refused, the booking still exists and a later retry
+   replays it.*
+5. User makes 10 bookings at 12:00:10. When can they book again, and what
+   does Retry-After say at 12:00:20? *At 12:01:00; it says 40.*
+6. What does the user see in the web app? *"Could not book: Too many
+   requests, try again in 40 seconds."*
+7. Redis is down. Can people still book? *Yes, fail open, one warning a
+   minute per limiter. Overbooking is still impossible: that's Postgres.*
+8. Why did the cancel/rebook test change? *It made up to 20 booking
+   requests in a minute for one user; it now moves the app clock a minute
+   per round. Its assertions are unchanged.*
+9. Why not count only successful bookings? *A failed request still costs a
+   transaction; abuse looks like many failures (e.g. 409s), so they must
+   count.*

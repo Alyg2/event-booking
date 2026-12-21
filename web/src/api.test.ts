@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { apiRequest, getAccessToken, refreshAccessToken, setAccessToken } from "./api";
+import { apiRequest, getAccessToken, rateLimitMessage, refreshAccessToken, setAccessToken } from "./api";
 
 type Call = { url: string; init: RequestInit | undefined };
 
@@ -250,5 +250,43 @@ describe("apiRequest on a 401", () => {
     await apiRequest("/v1/auth/login", { method: "POST", body: {}, fetchFn });
 
     expect(urls()).toEqual(["/v1/me", "/v1/auth/login"]);
+  });
+});
+
+describe("rateLimitMessage", () => {
+  it("says how long to wait, from Retry-After in seconds", () => {
+    expect(rateLimitMessage("42")).toBe("Too many requests, try again in 42 seconds.");
+    expect(rateLimitMessage("1")).toBe("Too many requests, try again in 1 second.");
+  });
+
+  it("rounds long waits to minutes", () => {
+    expect(rateLimitMessage("120")).toBe("Too many requests, try again in 2 minutes.");
+    expect(rateLimitMessage("61")).toBe("Too many requests, try again in 2 minutes.");
+    expect(rateLimitMessage("3600")).toBe("Too many requests, try again in 60 minutes.");
+  });
+
+  it("falls back to a vague message without a usable Retry-After", () => {
+    for (const header of [null, "", "soon", "0", "-5", "Wed, 21 Oct 2026 07:28:00 GMT"]) {
+      expect(rateLimitMessage(header), String(header)).toBe("Too many requests, try again in a moment.");
+    }
+  });
+});
+
+describe("apiRequest on 429 RATE_LIMITED", () => {
+  it("replaces the message with one that says how long to wait", async () => {
+    const fetchFn: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { code: "RATE_LIMITED", message: "Too many requests, try again later" } }), {
+        status: 429,
+        headers: { "Retry-After": "40" },
+      });
+
+    const result = await apiRequest("/v1/events/1/bookings", { method: "POST", fetchFn });
+
+    expect(result).toEqual({
+      ok: false,
+      status: 429,
+      code: "RATE_LIMITED",
+      message: "Too many requests, try again in 40 seconds.",
+    });
   });
 });

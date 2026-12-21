@@ -334,3 +334,20 @@ Nothing to set up. Decisions to confirm (say if you want any changed):
 To try it: create an event, book it as another user, then
 `curl -s localhost:3000/v1/events/<id>/attendees -H "Authorization: Bearer <organizer token>"`,
 or open /my-events and click "Show attendees".
+
+## 017 Rate limit booking and event creation
+
+Nothing to set up. Decisions to confirm (say if you want any changed):
+
+1. **Every authenticated request counts**, whatever the outcome: 400s,
+   409s (e.g. ALREADY_BOOKED) and idempotent replays with the same
+   `Idempotency-Key`. Requests without a valid token are a 401 and don't
+   count (the limit is keyed by user id, so it runs after the token check).
+2. **The web app rewrites every `RATE_LIMITED` message** in the fetch
+   wrapper ("Too many requests, try again in 40 seconds.", or "in N
+   minutes" over a minute), so login screens show it too, not only Book
+   and the create-event form.
+3. **One existing test changed**: "cancel and rebook at the same moment"
+   (api/src/bookings/cancel.test.ts) moves the app clock one minute per
+   round so its 20 booking requests don't hit the new limit. Its
+   assertions are the same.

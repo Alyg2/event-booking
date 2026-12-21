@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireAuth, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
 import { eventIdSchema } from "../events/schemas.js";
+import { rateLimit, type RateLimitDeps } from "../rate-limit.js";
 import { parse } from "../validation.js";
 import { bookingFingerprint, parseIdempotencyKey } from "./idempotency.js";
 import { listMyBookingsQuerySchema } from "./schemas.js";
@@ -15,17 +16,38 @@ const bookingIdSchema = eventIdSchema;
 // (a client sending {"seats": 2} should learn it booked one).
 const noBodySchema = z.strictObject({});
 
-export function bookingsRouter({ bookings, auth }: { bookings: BookingsService; auth: AuthService }): express.Router {
+export function bookingsRouter({
+  bookings,
+  auth,
+  limits,
+}: {
+  bookings: BookingsService;
+  auth: AuthService;
+  limits: RateLimitDeps;
+}): express.Router {
   const router = express.Router();
+
+  // 10 booking requests per user per minute (PRD). Keyed by the user id
+  // from the access token, so it must run after requireAuth. Every request
+  // counts, whatever its outcome: a 409, a 400 and an idempotent replay are
+  // all still work for the server. See docs/design.md.
+  const bookingPerUser = rateLimit(limits, {
+    name: "booking-user",
+    limit: 10,
+    windowSeconds: 60,
+    key: (req) => String(userIdOf(req)),
+  });
 
   // Book one seat. The user is whoever the access token says; there is no
   // body. Requires an Idempotency-Key header; a repeat of a key gets the
   // stored response. 201 + Location; 400 IDEMPOTENCY_KEY_REQUIRED /
   // VALIDATION_FAILED, 401, 404 EVENT_NOT_FOUND, 409 EVENT_FULL /
   // EVENT_CANCELLED / EVENT_STARTED / ALREADY_BOOKED, 422
-  // IDEMPOTENCY_KEY_REUSED. (Rate limit: issue 017.)
-  // requireAuth runs first: keys belong to a user, so we need to know who.
-  router.post("/events/:id/bookings", requireAuth(auth), async (req, res) => {
+  // IDEMPOTENCY_KEY_REUSED, 429 RATE_LIMITED.
+  // requireAuth runs first: keys and the rate limit belong to a user, so we
+  // need to know who. A request without a valid token is a 401 and never
+  // touches the user's rate-limit counter.
+  router.post("/events/:id/bookings", requireAuth(auth), bookingPerUser, async (req, res) => {
     const key = parseIdempotencyKey(req.get("Idempotency-Key"));
     const eventId = parse(eventIdSchema, req.params.id);
     // No body (or an empty one, {}); the request's meaning is all in the

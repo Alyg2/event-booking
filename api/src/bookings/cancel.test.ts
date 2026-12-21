@@ -6,7 +6,7 @@ import { seatCountMismatches } from "../testing/invariants.js";
 
 // poolMax 20: the concurrent tests fire several requests at once, and each
 // transaction needs its own connection to really overlap in Postgres.
-const { app, db, createUser } = useTestApp({ poolMax: 20 });
+const { app, db, createUser, setNow } = useTestApp({ poolMax: 20 });
 
 let organizer: { id: number; token: string };
 let attendee: { id: number; token: string };
@@ -223,7 +223,13 @@ describe("rebooking after a cancel", () => {
     // so they queue in one order and can't wait on each other in a cycle
     // (a deadlock would come back as a 500).
     const eventId = await insertEvent();
+    const start = Date.now();
     for (let round = 0; round < 10; round += 1) {
+      // Each round makes up to 2 booking requests, and the user may make 10
+      // a minute (issue 017). Moving the app clock one minute per round puts
+      // each round in a fresh rate-limit window, so the test stays about
+      // locking, not the limit. (The access token lasts 15 minutes.)
+      setNow(new Date(start + round * 60_000));
       const bookingId = await bookedSeat(eventId);
 
       const [cancelled, rebooked] = await Promise.all([cancel(bookingId), book(eventId)]);

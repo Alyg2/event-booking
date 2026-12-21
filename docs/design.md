@@ -59,6 +59,11 @@ Hand-written middleware (`INCR` + `EXPIRE`), shared across API instances.
 
 - Over the limit: 429 with `Retry-After`. Accounts are throttled, never
   locked, so an attacker can't lock a victim out on purpose.
+- Booking and event creation are keyed by user id, so the limiter runs
+  after the token check (unauthenticated requests are a 401 and not
+  counted). Every authenticated request counts, including idempotent
+  replays: a replay still costs a request, and a client retrying more than
+  10 times a minute is misbehaving whether or not it reuses its key.
 - Fixed windows allow a 2x burst at the window boundary. Accepted at these
   numbers; a token bucket is the upgrade at 100x.
 - Client IP comes from Express `trust proxy` set to the exact number of

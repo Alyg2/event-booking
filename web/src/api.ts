@@ -91,6 +91,19 @@ async function send(
   }
 }
 
+// The text to show for a 429 RATE_LIMITED, from its Retry-After header.
+// Our API always sends whole seconds ("Retry-After: 42"). The standard also
+// allows an HTTP date; we don't send one, so anything that isn't a positive
+// whole number of seconds gets the vague message instead of a wrong number.
+export function rateLimitMessage(retryAfter: string | null): string {
+  const seconds = retryAfter !== null && /^\d+$/.test(retryAfter) ? Number(retryAfter) : 0;
+  if (seconds <= 0) return "Too many requests, try again in a moment.";
+  if (seconds === 1) return "Too many requests, try again in 1 second.";
+  if (seconds <= 60) return `Too many requests, try again in ${seconds} seconds.`;
+  // Round up: "try again in 1 minute" after 61 seconds would be too early.
+  return `Too many requests, try again in ${Math.ceil(seconds / 60)} minutes.`;
+}
+
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<ApiResult<T>> {
   const { method = "GET", body, headers = {}, fetchFn = fetch } = options;
 
@@ -114,5 +127,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   if (res.ok) return { ok: true, status: res.status, data: parsed as T };
 
   const error = apiError(parsed) ?? { code: "HTTP_ERROR", message: `The API responded with HTTP ${res.status}` };
+  // The API's own text is "try again later"; the header says exactly when.
+  // Done here, so every screen (Book button, create-event form, login)
+  // shows the wait without its own code.
+  if (error.code === "RATE_LIMITED") error.message = rateLimitMessage(res.headers.get("Retry-After"));
   return { ok: false, status: res.status, ...error };
 }

@@ -351,16 +351,25 @@ Every error uses one format:
 Fixed windows counted in Redis (`api/src/rate-limit.ts`), so every API
 instance shares the same counters.
 
-| Endpoint                | Counted per                    | Limit         |
-| ----------------------- | ------------------------------ | ------------- |
-| `POST /v1/auth/login`   | client IP, every attempt       | 20 / minute   |
-| `POST /v1/auth/login`   | email, failed attempts only    | 5 / 15 minutes |
-| `POST /v1/auth/signup`  | client IP, every attempt       | 5 / hour      |
-| `POST /v1/auth/refresh` | client IP, every attempt       | 30 / minute   |
+| Endpoint                       | Counted per                    | Limit          |
+| ------------------------------ | ------------------------------ | -------------- |
+| `POST /v1/auth/login`          | client IP, every attempt       | 20 / minute    |
+| `POST /v1/auth/login`          | email, failed attempts only    | 5 / 15 minutes |
+| `POST /v1/auth/signup`         | client IP, every attempt       | 5 / hour       |
+| `POST /v1/auth/refresh`        | client IP, every attempt       | 30 / minute    |
+| `POST /v1/events/:id/bookings` | user (from the access token)   | 10 / minute    |
+| `POST /v1/events`              | user (from the access token)   | 10 / hour      |
 
 - Over a limit: `429 RATE_LIMITED` with a `Retry-After` header (seconds
   until the window ends). Windows are aligned to the clock (a 15-minute
   window is :00 to :15, :15 to :30, ...).
+- The per-user limits run after the token check: a request without a valid
+  token is a `401` and isn't counted. Every authenticated request counts,
+  whatever its outcome (`409`, `400`, and idempotent replays with the same
+  `Idempotency-Key` too).
+- The web app turns `RATE_LIMITED` into "Too many requests, try again in N
+  seconds." using `Retry-After` (on the Book button, the create-event form
+  and the login forms).
 - A successful login clears that email's failure count. Accounts are
   throttled, never locked: the count starts again at zero in the next window.
 - The client IP is `req.ip`, taken from `X-Forwarded-For` only as far as

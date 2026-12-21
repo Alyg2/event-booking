@@ -58,9 +58,10 @@ export function createApp({
   const v1 = express.Router();
   v1.use(healthRouter({ logger, db, redis }));
   // Rate limits share the app's clock, so tests can move to the next window.
-  v1.use(authRouter(auth, { redis, logger, now }));
-  v1.use(eventsRouter({ events, auth, now }));
-  v1.use(bookingsRouter({ bookings, auth }));
+  const limits = { redis, logger, now };
+  v1.use(authRouter(auth, limits));
+  v1.use(eventsRouter({ events, auth, now, limits }));
+  v1.use(bookingsRouter({ bookings, auth, limits }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.
   v1.use(() => {
     throw new AppError(404, "NOT_FOUND", "Route not found");

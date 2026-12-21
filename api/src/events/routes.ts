@@ -1,6 +1,7 @@
 import express from "express";
 import { requireAuth, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
+import { rateLimit, type RateLimitDeps } from "../rate-limit.js";
 import { parse } from "../validation.js";
 import {
   createEventSchema,
@@ -16,18 +17,30 @@ export function eventsRouter({
   events,
   auth,
   now,
+  limits,
 }: {
   events: EventsService;
   auth: AuthService;
   now: () => Date;
+  limits: RateLimitDeps;
 }): express.Router {
   const router = express.Router();
+  // 10 new events per user per hour (PRD): the public demo has no
+  // moderation, so this bounds how much one account can spam the list.
+  // Keyed by user id, so it runs after requireAuth. Every request counts,
+  // invalid ones (400) included.
+  const createPerUser = rateLimit(limits, {
+    name: "event-create-user",
+    limit: 10,
+    windowSeconds: 60 * 60,
+    key: (req) => String(userIdOf(req)),
+  });
   const createSchema = createEventSchema(now);
   const editSchema = editEventSchema(now);
 
   // Any logged-in user can organize. The organizer is whoever the access
-  // token says, never a field in the body. (Rate limit: issue 017.)
-  router.post("/events", requireAuth(auth), async (req, res) => {
+  // token says, never a field in the body. 429 RATE_LIMITED after 10 an hour.
+  router.post("/events", requireAuth(auth), createPerUser, async (req, res) => {
     const input = parse(createSchema, req.body);
     const event = await events.create(userIdOf(req), input);
     // 201 Created + Location: where the new resource lives.
