@@ -4,21 +4,16 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
 import { createLogger } from "./logger.js";
-
-// Local docker-compose services. Issue 002 moves these into one test config
-// with a separate test database.
-const DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? "postgres://event_booking:event_booking@localhost:5432/event_booking";
-const REDIS_URL = process.env.TEST_REDIS_URL ?? "redis://localhost:6379/1";
+import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./testing/config.js";
 
 const logger = createLogger({ write: () => {} });
-const db = new pg.Pool({ connectionString: DATABASE_URL });
-const redis = new Redis(REDIS_URL, { lazyConnect: true });
+const db = new pg.Pool({ connectionString: TEST_DATABASE_URL });
+const redis = new Redis(TEST_REDIS_URL, { lazyConnect: true });
 
 // Port 1 refuses connections immediately: a database that is down.
 const deadDb = new pg.Pool({ connectionString: "postgres://nobody@localhost:1/none" });
 // Never connected: a Redis that is unavailable.
-const deadRedis = new Redis(REDIS_URL, { lazyConnect: true });
+const deadRedis = new Redis(TEST_REDIS_URL, { lazyConnect: true });
 
 beforeAll(async () => {
   await redis.connect();
