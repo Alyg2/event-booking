@@ -78,4 +78,50 @@ describe("migrate", () => {
     expect(applied).toEqual(["0003_add_another.sql"]);
     expect(await rows("SELECT name FROM widgets ORDER BY id")).toEqual([{ name: "first" }, { name: "second" }]);
   });
+
+  it("rolls back a failing file, stops, and names the file in the error", async () => {
+    const folder = await writeMigrations({
+      "0001_create_widgets.sql": widgets["0001_create_widgets.sql"],
+      // The first statement works; the second fails.
+      "0002_broken.sql": "INSERT INTO widgets (name) VALUES ('half');\nSELECT * FROM no_such_table;",
+      "0003_add_another.sql": "INSERT INTO widgets (name) VALUES ('third');",
+    });
+
+    await expect(migrate(databaseUrl, folder)).rejects.toThrow(/0002_broken\.sql/);
+
+    // 0001 stays applied; nothing from 0002 is left; 0003 never ran.
+    expect(await rows("SELECT name FROM schema_migrations")).toEqual([{ name: "0001_create_widgets.sql" }]);
+    expect(await rows("SELECT name FROM widgets")).toEqual([]);
+  });
+
+  it("applies the fixed file on the next run", async () => {
+    const folder = await writeMigrations({
+      "0001_create_widgets.sql": widgets["0001_create_widgets.sql"],
+      "0002_broken.sql": "SELECT * FROM no_such_table;",
+    });
+    await expect(migrate(databaseUrl, folder)).rejects.toThrow();
+    await writeFile(join(folder, "0002_broken.sql"), "INSERT INTO widgets (name) VALUES ('fixed');");
+
+    const applied = await migrate(databaseUrl, folder);
+
+    expect(applied).toEqual(["0002_broken.sql"]);
+    expect(await rows("SELECT name FROM widgets")).toEqual([{ name: "fixed" }]);
+  });
+
+  it("rolls back the file's changes if recording it fails", async () => {
+    // Contrived on purpose: this file records itself, so the runner's own
+    // INSERT into schema_migrations hits a duplicate key AFTER the file's SQL
+    // has succeeded. Only a transaction around both undoes the widget insert.
+    const folder = await writeMigrations({
+      "0001_create_widgets.sql": widgets["0001_create_widgets.sql"],
+      "0002_records_itself.sql":
+        "INSERT INTO widgets (name) VALUES ('orphan');\n" +
+        "INSERT INTO schema_migrations (name) VALUES ('0002_records_itself.sql');",
+    });
+
+    await expect(migrate(databaseUrl, folder)).rejects.toThrow(/0002_records_itself\.sql/);
+
+    expect(await rows("SELECT name FROM widgets")).toEqual([]);
+    expect(await rows("SELECT name FROM schema_migrations")).toEqual([{ name: "0001_create_widgets.sql" }]);
+  });
 });

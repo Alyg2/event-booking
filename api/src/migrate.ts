@@ -29,8 +29,19 @@ export async function migrate(databaseUrl: string, folder: string): Promise<stri
       const sql = await readFile(join(folder, name), "utf8");
       // No parameters here, so pg sends the file as one simple query, which
       // may hold several statements separated by semicolons.
-      await client.query(sql);
-      await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [name]);
+      // The file's SQL and its record commit together or not at all, so a
+      // file is never half-applied, or applied but unrecorded.
+      try {
+        await client.query("BEGIN");
+        await client.query(sql);
+        await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [name]);
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        // Stop the run here: later files may depend on this one.
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`Migration ${name} failed: ${reason}`, { cause: error });
+      }
     }
 
     return pending;
