@@ -82,6 +82,14 @@ export type BookingsService = {
   book(userId: number, eventId: number, idempotency: IdempotencyKey): Promise<BookResult>;
   // The booking if it exists AND belongs to userId; otherwise null.
   getOwn(userId: number, bookingId: number): Promise<Booking | null>;
+  // Cancel userId's booking and free its seat. Idempotent: an already
+  // cancelled booking is returned as it is, with no counter change.
+  // Throws AppError 404 BOOKING_NOT_FOUND (unknown or not yours), 409
+  // EVENT_CANCELLED / EVENT_STARTED.
+  cancel(userId: number, bookingId: number): Promise<Booking>;
+  // userId's ACTIVE booking for eventId, or null if they hold none.
+  // Throws AppError 404 EVENT_NOT_FOUND if the event doesn't exist.
+  activeForEvent(userId: number, eventId: number): Promise<Booking | null>;
 };
 
 export function createBookingsService({ db }: { db: pg.Pool }): BookingsService {
@@ -231,6 +239,96 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
         [bookingId, userId],
       );
       return rows[0] ? toBooking(rows[0]) : null;
+    },
+
+    async cancel(userId, bookingId) {
+      const booking = await withTransaction(db, async (client): Promise<Booking> => {
+        // Step 1: lock the booking's EVENT row first. Booking (book above)
+        // also locks the event row first (the gate UPDATE) and only then
+        // inserts a booking row. Taking locks in the same order everywhere
+        // means two transactions can queue behind each other but never wait
+        // on each other in a circle (a deadlock). It also means an organizer
+        // cancelling the event right now (which locks the same row) is
+        // either fully before us (we see 'cancelled' below) or after us.
+        // Ownership is in the subquery, so "not yours" finds no row, just
+        // like "doesn't exist": both are a 404.
+        const locked = await client.query<{ status: string; started: boolean }>(
+          `SELECT e.status, e.starts_at <= now() AS started FROM events e
+           WHERE e.id = (SELECT b.event_id FROM bookings b WHERE b.id = $1 AND b.user_id = $2)
+           FOR UPDATE`,
+          [bookingId, userId],
+        );
+        const event = locked.rows[0];
+        if (!event) throw bookingNotFound();
+
+        // Step 2: the conditional UPDATE. "AND status = 'active'" is what
+        // makes a double click harmless: only the request that actually
+        // flips active -> cancelled gets a row back, so only it frees the
+        // seat. The event rules are in the WHERE too (scheduled, not started
+        // by the database clock); the event row is locked, so they can't
+        // change under us.
+        const changed = await client.query<BookingRow>(
+          `UPDATE bookings SET status = 'cancelled', cancelled_at = now()
+           WHERE id = $1 AND user_id = $2 AND status = 'active'
+             AND EXISTS (SELECT 1 FROM events e
+                         WHERE e.id = bookings.event_id AND e.status = 'scheduled' AND e.starts_at > now())
+           RETURNING ${BOOKING_COLUMNS}`,
+          [bookingId, userId],
+        );
+        const row = changed.rows[0];
+        if (row) {
+          // Step 3: only now, and only for the request that changed the row,
+          // give the seat back. version goes up as on every event change.
+          await client.query(
+            `UPDATE events SET seats_booked = seats_booked - 1, version = version + 1, updated_at = now()
+             WHERE id = $1`,
+            [row.event_id],
+          );
+          return toBooking(row);
+        }
+
+        // Zero rows: say why. Already cancelled comes FIRST, so a repeat
+        // is a success even if the event has since started or been
+        // cancelled: the user asked for "cancelled" and it is.
+        const current = await client.query<BookingRow>(
+          `SELECT ${BOOKING_COLUMNS} FROM bookings WHERE id = $1 AND user_id = $2`,
+          [bookingId, userId],
+        );
+        const existing = current.rows[0];
+        if (!existing) throw new Error(`booking ${bookingId} vanished while its event was locked`);
+        if (existing.status === "cancelled") return toBooking(existing);
+        if (event.status === "cancelled") throw new AppError(409, "EVENT_CANCELLED", "The event has been cancelled");
+        if (event.started) throw new AppError(409, "EVENT_STARTED", "The event has already started");
+        throw new Error(`booking ${bookingId} is active and cancellable, yet the UPDATE matched nothing`);
+      });
+      // Committed. AFTER COMMIT hook goes here: publish the live update
+      // { eventId, version, seatsLeft } for the freed seat (issue 018), only
+      // when this request changed the row (not for a repeat).
+      return booking;
+    },
+
+    async activeForEvent(userId, eventId) {
+      // One query: the LEFT JOIN keeps the event row even when there is no
+      // booking, so "event missing" (no row) and "no booking" (a row with
+      // NULL booking columns) are told apart. The partial unique index
+      // bookings_one_active serves the join.
+      const { rows } = await db.query<{
+        id: number | null;
+        event_id: number | null;
+        status: "active" | "cancelled" | null;
+        created_at: Date | null;
+        cancelled_at: Date | null;
+      }>(
+        `SELECT b.id, b.event_id, b.status, b.created_at, b.cancelled_at
+         FROM events e
+         LEFT JOIN bookings b ON b.event_id = e.id AND b.user_id = $2 AND b.status = 'active'
+         WHERE e.id = $1`,
+        [eventId, userId],
+      );
+      const row = rows[0];
+      if (!row) throw eventNotFound();
+      if (row.id === null || row.event_id === null || row.status === null || row.created_at === null) return null;
+      return toBooking({ ...row, id: row.id, event_id: row.event_id, status: row.status, created_at: row.created_at });
     },
   };
 }

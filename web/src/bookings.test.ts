@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bookEvent, createBooker, isBookable } from "./bookings";
+import { bookEvent, bookingAction, cancelBooking, createBooker, getMyBooking, isBookable, type Booking } from "./bookings";
 import type { PublicEvent } from "./events";
 
 const event: PublicEvent = {
@@ -129,5 +129,81 @@ describe("createBooker (one Idempotency-Key per booking attempt)", () => {
     await createBooker()(7, api.fetchFn);
 
     expect(api.keys[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+});
+
+const activeBooking: Booking = {
+  id: 3,
+  eventId: 7,
+  status: "active",
+  createdAt: "2029-06-01T00:00:00.000Z",
+  cancelledAt: null,
+};
+
+describe("bookingAction (which button the event page shows)", () => {
+  it("offers Cancel when the user holds an active booking of a cancellable event", () => {
+    expect(bookingAction(event, activeBooking, true, now)).toBe("cancel");
+    // Even when the event is full: the user holds one of the seats.
+    expect(bookingAction({ ...event, seatsLeft: 0 }, activeBooking, true, now)).toBe("cancel");
+  });
+
+  it("offers nothing to a booking holder once the event has started or was cancelled", () => {
+    expect(bookingAction(event, activeBooking, true, new Date("2030-01-01T19:00:00Z"))).toBe("none");
+    expect(bookingAction({ ...event, status: "cancelled" }, activeBooking, true, now)).toBe("none");
+  });
+
+  it("offers Book to a logged-in user without a booking, Log in to a visitor", () => {
+    expect(bookingAction(event, null, true, now)).toBe("book");
+    expect(bookingAction(event, null, false, now)).toBe("login");
+  });
+
+  it("offers nothing when the event can't be booked", () => {
+    expect(bookingAction({ ...event, seatsLeft: 0 }, null, true, now)).toBe("none");
+    expect(bookingAction({ ...event, seatsLeft: 0 }, null, false, now)).toBe("none");
+  });
+});
+
+describe("cancelBooking", () => {
+  it("POSTs to /v1/bookings/:id/cancel and returns the cancelled booking", async () => {
+    const calls: { url: string; method: string | undefined }[] = [];
+    const cancelled = { ...activeBooking, status: "cancelled", cancelledAt: "2029-06-02T00:00:00.000Z" };
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method });
+      return new Response(JSON.stringify(cancelled), { status: 200 });
+    };
+
+    const result = await cancelBooking(3, fetchFn);
+
+    expect(calls).toEqual([{ url: "/v1/bookings/3/cancel", method: "POST" }]);
+    expect(result).toEqual({ ok: true, status: 200, data: cancelled });
+  });
+
+  it("hands back the API's error, e.g. EVENT_STARTED", async () => {
+    const fetchFn: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { code: "EVENT_STARTED", message: "The event has already started" } }), {
+        status: 409,
+      });
+
+    expect(await cancelBooking(3, fetchFn)).toEqual({
+      ok: false,
+      status: 409,
+      code: "EVENT_STARTED",
+      message: "The event has already started",
+    });
+  });
+});
+
+describe("getMyBooking", () => {
+  it("GETs /v1/events/:id/bookings/mine and unwraps the booking (or null)", async () => {
+    const urls: string[] = [];
+    const answers = [{ booking: activeBooking }, { booking: null }];
+    const fetchFn: typeof fetch = async (input) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify(answers.shift()), { status: 200 });
+    };
+
+    expect(await getMyBooking(7, fetchFn)).toEqual({ ok: true, status: 200, data: activeBooking });
+    expect(await getMyBooking(7, fetchFn)).toEqual({ ok: true, status: 200, data: null });
+    expect(urls).toEqual(["/v1/events/7/bookings/mine", "/v1/events/7/bookings/mine"]);
   });
 });

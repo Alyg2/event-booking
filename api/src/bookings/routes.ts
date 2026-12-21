@@ -47,5 +47,25 @@ export function bookingsRouter({ bookings, auth }: { bookings: BookingsService; 
     res.json(booking);
   });
 
+  // Cancel my booking (an action on a resource: POST .../cancel, like
+  // cancelling an event). 200 with the cancelled booking, also for a repeat
+  // (idempotent); 400, 401, 404 BOOKING_NOT_FOUND (unknown or not yours),
+  // 409 EVENT_CANCELLED / EVENT_STARTED. No body.
+  router.post("/bookings/:id/cancel", requireAuth(auth), async (req, res) => {
+    const booking = await bookings.cancel(userIdOf(req), parse(bookingIdSchema, req.params.id));
+    res.json(booking);
+  });
+
+  // Do I hold a booking for this event? For the event page, so it can show
+  // "Cancel booking" instead of "Book", also after a reload. Always 200
+  // with { booking } (null when none): "no booking" is a normal answer, not
+  // an error, and a 404 would be confused with "no such event" (which IS a
+  // 404 EVENT_NOT_FOUND). A separate, authenticated endpoint keeps the
+  // public GET /v1/events/:id free of per-user data.
+  router.get("/events/:id/bookings/mine", requireAuth(auth), async (req, res) => {
+    const booking = await bookings.activeForEvent(userIdOf(req), parse(eventIdSchema, req.params.id));
+    res.json({ booking });
+  });
+
   return router;
 }

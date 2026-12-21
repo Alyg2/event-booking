@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { User } from "../auth";
-import { createBooker, isBookable, type Booking } from "../bookings";
+import { bookingAction, cancelBooking, createBooker, getMyBooking, type Booking } from "../bookings";
 import { formatEventTime, getEvent, type PublicEvent } from "../events";
 import { Link } from "../Link";
 import { NotFoundPage } from "./NotFoundPage";
@@ -11,17 +11,24 @@ type State =
   | { kind: "notFound" }
   | { kind: "error"; message: string };
 
-// The Book button's state. "booked" holds the booking the API returned.
+// The Book / Cancel button's state: a request in flight, its happy
+// outcome to announce, or its error to show.
 type BookingState =
   | { kind: "idle" }
   | { kind: "booking" }
-  | { kind: "booked"; booking: Booking }
+  | { kind: "cancelling" }
+  | { kind: "done"; message: string }
   | { kind: "failed"; message: string };
 
-// /events/:id: one event, readable by anyone. Logged-in users can book it.
+// /events/:id: one event, readable by anyone. Logged-in users can book it,
+// and cancel their booking.
 export function EventPage({ id, user }: { id: string; user: User | null }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [bookingState, setBookingState] = useState<BookingState>({ kind: "idle" });
+  // The logged-in user's active booking for this event, asked from the
+  // server (GET /v1/events/:id/bookings/mine) so it survives a reload.
+  const [myBooking, setMyBooking] = useState<Booking | null>(null);
+  const userId = user?.id ?? null;
   // One booker per page: it remembers the Idempotency-Key of an attempt
   // whose outcome is unknown, so clicking again after a network error resends the same key.
   const [bookSeat] = useState(() => createBooker());
@@ -31,9 +38,15 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
     let current = true;
     setState({ kind: "loading" });
     setBookingState({ kind: "idle" });
-    void getEvent(id).then((result) => {
+    setMyBooking(null);
+    void getEvent(id).then(async (result) => {
       if (!current) return;
-      if (result.ok) setState({ kind: "loaded", event: result.data });
+      if (result.ok) {
+        setState({ kind: "loaded", event: result.data });
+        if (userId === null) return;
+        const mine = await getMyBooking(result.data.id);
+        if (current && mine.ok) setMyBooking(mine.data);
+      }
       // 400: the id can't be an event id ("/events/abc"); for a visitor
       // that's the same as an event that doesn't exist.
       else if (result.status === 404 || result.status === 400) setState({ kind: "notFound" });
@@ -42,7 +55,7 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
     return () => {
       current = false;
     };
-  }, [id]);
+  }, [id, userId]);
 
   if (state.kind === "loading") return <p className="muted">Loading…</p>;
   if (state.kind === "notFound") return <NotFoundPage title="Event not found" />;
@@ -50,15 +63,44 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
 
   const { event } = state;
 
+  // After a book or cancel, success or not, the seat count has probably
+  // changed (ours, or someone else's): show the server's current copy, and
+  // what it says about our booking (e.g. a failed cancel because we had
+  // already cancelled in another tab).
+  async function refresh() {
+    const [fresh, mine] = await Promise.all([getEvent(String(event.id)), getMyBooking(event.id)]);
+    if (fresh.ok) setState({ kind: "loaded", event: fresh.data });
+    if (mine.ok) setMyBooking(mine.data);
+  }
+
   async function handleBook() {
     setBookingState({ kind: "booking" });
     const result = await bookSeat(event.id);
-    setBookingState(result.ok ? { kind: "booked", booking: result.data } : { kind: "failed", message: result.message });
-    // Success or not, the seat count has probably changed (ours, or the
-    // last seat went to someone else): show the server's current copy.
-    const fresh = await getEvent(String(event.id));
-    if (fresh.ok) setState({ kind: "loaded", event: fresh.data });
+    if (result.ok) setMyBooking(result.data);
+    setBookingState(
+      result.ok
+        ? { kind: "done", message: "You're booked. See you there!" }
+        : { kind: "failed", message: `Could not book: ${result.message}` },
+    );
+    await refresh();
   }
+
+  async function handleCancel(booking: Booking) {
+    // A seat given up may go to someone else right away: ask first.
+    if (!window.confirm("Cancel your booking? Your seat may go to someone else.")) return;
+    setBookingState({ kind: "cancelling" });
+    const result = await cancelBooking(booking.id);
+    if (result.ok) setMyBooking(null);
+    setBookingState(
+      result.ok
+        ? { kind: "done", message: "Your booking is cancelled." }
+        : { kind: "failed", message: `Could not cancel: ${result.message}` },
+    );
+    await refresh();
+  }
+
+  const action = bookingAction(event, myBooking, user !== null);
+  const busy = bookingState.kind === "booking" || bookingState.kind === "cancelling";
 
   return (
     <article className="event">
@@ -84,25 +126,30 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
       {event.description && <p className="event-description">{event.description}</p>}
 
       <section className="booking">
-        {bookingState.kind === "booked" ? (
-          <p role="status">You're booked. See you there!</p>
-        ) : (
-          isBookable(event) &&
-          (user ? (
-            <>
-              {/* Consent before booking: the attendee list shows these. */}
-              <p className="muted">The organizer will see your name and email.</p>
-              <button type="button" onClick={() => void handleBook()} disabled={bookingState.kind === "booking"}>
-                {bookingState.kind === "booking" ? "Booking…" : "Book a seat"}
-              </button>
-            </>
-          ) : (
-            <p className="muted">
-              <Link to="/login">Log in</Link> to book a seat.
-            </p>
-          ))
+        {bookingState.kind === "done" && <p role="status">{bookingState.message}</p>}
+        {action === "cancel" && myBooking && (
+          <>
+            <p className="muted">You have a seat for this event.</p>
+            <button type="button" onClick={() => void handleCancel(myBooking)} disabled={busy}>
+              {bookingState.kind === "cancelling" ? "Cancelling…" : "Cancel booking"}
+            </button>
+          </>
         )}
-        {bookingState.kind === "failed" && <p role="alert">Could not book: {bookingState.message}</p>}
+        {action === "book" && (
+          <>
+            {/* Consent before booking: the attendee list shows these. */}
+            <p className="muted">The organizer will see your name and email.</p>
+            <button type="button" onClick={() => void handleBook()} disabled={busy}>
+              {bookingState.kind === "booking" ? "Booking…" : "Book a seat"}
+            </button>
+          </>
+        )}
+        {action === "login" && (
+          <p className="muted">
+            <Link to="/login">Log in</Link> to book a seat.
+          </p>
+        )}
+        {bookingState.kind === "failed" && <p role="alert">{bookingState.message}</p>}
       </section>
     </article>
   );

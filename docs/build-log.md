@@ -2058,3 +2058,187 @@ substitute: read an entry, then answer its questions without looking.
     reuses that key.*
 15. What is "effectively once"? *At-least-once delivery (retry until
     answered) plus an idempotent server (repeats are harmless).*
+
+## 014 Cancel booking and rebook
+
+### What was built
+
+- `api/src/bookings/service.ts`: two new methods on the bookings service.
+  - `cancel(userId, bookingId)`: one transaction, three steps.
+    1. **Lock the event row first**: `SELECT e.status, e.starts_at <= now()
+       AS started FROM events e WHERE e.id = (SELECT b.event_id FROM
+       bookings b WHERE b.id = $1 AND b.user_id = $2) FOR UPDATE`. The
+       subquery holds the ownership check, so "not yours" and "doesn't
+       exist" both find no row = `404 BOOKING_NOT_FOUND`.
+    2. **The conditional UPDATE**: `UPDATE bookings SET status =
+       'cancelled', cancelled_at = now() WHERE id = $1 AND user_id = $2 AND
+       status = 'active' AND EXISTS (event is scheduled and starts_at >
+       now()) RETURNING ...`.
+    3. **Only if step 2 returned a row**: `UPDATE events SET seats_booked =
+       seats_booked - 1, version = version + 1, updated_at = now()`.
+    If step 2 returned nothing, it reads the booking and explains why, in
+    this order: already cancelled = return it (`200`, nothing changed);
+    event cancelled = `409 EVENT_CANCELLED`; started = `409 EVENT_STARTED`.
+    A comment marks the after-commit spot where issue 018 will publish the
+    freed seat.
+  - `activeForEvent(userId, eventId)`: one query, `events LEFT JOIN
+    bookings` (only this user's active booking). No row = the event doesn't
+    exist (`404 EVENT_NOT_FOUND`); a row with NULL booking columns = no
+    booking (`null`).
+- `api/src/bookings/routes.ts`: `POST /v1/bookings/:id/cancel` and
+  `GET /v1/events/:id/bookings/mine` (returns `{ booking }`, `null` when
+  none). Both behind `requireAuth`, ids validated with zod.
+- `api/src/bookings/cancel.test.ts` (16 tests, real Postgres): cancel frees
+  the seat and bumps version; a second cancel is the same `200` and changes
+  no counter; **5 cancels at the same moment** free exactly one seat; 401;
+  someone else's booking and an unknown id give the same 404 and change
+  nothing; 400 for a bad id; 409 after the start (start time written into
+  the past directly); 409 for a cancelled event (cancelled through the real
+  organizer endpoint); a cancelled booking stays `200` after the event
+  starts; **rebooking** after a cancel makes a new active row; a cancel
+  frees a full event's seat for someone else; **cancel + rebook at the same
+  moment, 10 rounds**, never a 500; the `/mine` endpoint (null, active,
+  ignores cancelled and others' bookings, 401/404/400). An `afterEach`
+  checks `seatCountMismatches(db)` is empty after *every* test in the file.
+- `web/src/bookings.ts`: `bookingAction(event, myBooking, loggedIn, now)`
+  decides which control the page shows: `"cancel"` (you hold an active
+  booking of an upcoming, scheduled event; even when it's full, because
+  one of those seats is yours), `"book"`, `"login"` or `"none"`.
+  `cancelBooking(id)` and `getMyBooking(eventId)` call the two endpoints.
+  7 new unit tests.
+- `web/src/pages/EventPage.tsx`: on load, a logged-in user's page also asks
+  `/bookings/mine`, so "Cancel booking" shows after a reload, not only
+  right after booking. Cancel asks `window.confirm` first, then calls the
+  API; after book or cancel the page re-fetches the event (seats left) and
+  `/mine` (so a failed cancel, e.g. you already cancelled in another tab,
+  shows the true state). Errors appear as "Could not cancel: <message>".
+- README: two API rows and curl lines.
+
+### Concepts, with examples
+
+- **Idempotent cancel: only the request that changed the row adjusts the
+  counter.** `UPDATE ... WHERE ... AND status = 'active' RETURNING` either
+  flips the row and returns it, or matches nothing. A double-click, step by
+  step (event has 3 seats booked):
+  - Click 1 (transaction A) and click 2 (B) arrive together.
+  - A locks the event row. B wants the same lock and waits.
+  - A: booking is active -> UPDATE returns the row -> seats_booked 3 -> 2.
+    A commits.
+  - B gets the lock. B's UPDATE now sees `status = 'cancelled'` -> zero
+    rows -> no decrement. B reads the booking, sees it's cancelled, and
+    returns the same `200`.
+  - Result: 2, not 1. Both users of the button got a success, the seat was
+    freed once.
+- **Why "SELECT the status, then UPDATE" would double-decrement.** Same two
+  clicks, but code that first does `SELECT status` and decides in
+  JavaScript: A reads "active", B reads "active" (A hasn't committed yet),
+  both run `seats_booked - 1`. 3 -> 1, and the event now claims one more
+  free seat than exists: someone can overbook it. The check and the change
+  must be the same statement (or the check must happen under a lock).
+  That's the same idea as the booking gate in 012, in reverse.
+- **Lock ordering and deadlock avoidance.** A deadlock is two transactions
+  each holding a lock the other one needs, so neither can go on; Postgres
+  notices after about a second and kills one (error `40P01`, a 500 for us).
+  Booking takes its locks in this order: the **event row** (gate UPDATE),
+  then a **booking row** (the INSERT; if the same user has an active
+  booking whose cancel isn't committed yet, the unique index makes the
+  INSERT wait for that cancel). If cancel went the other way, booking row
+  first and then the event row:
+  - Cancel (C) updates Ann's booking -> holds the booking row.
+  - Rebook (R) takes the event row, then its INSERT waits for C (unique
+    index, same event and user).
+  - C now wants the event row to decrement -> waits for R.
+  - C waits for R, R waits for C: deadlock.
+  So cancel locks the event row first (`SELECT ... FOR UPDATE`), then the
+  booking. Everyone takes the event first; they queue instead of circling.
+  I checked this for real: removing `FOR UPDATE` makes the "cancel +
+  rebook at the same moment" test fail with Postgres's `deadlock detected`.
+  Locking the event first also settles the race with an organizer
+  cancelling the event (which locks the same row): we either see the event
+  as cancelled (409) or we finish first and our cancel stands. With only an
+  `EXISTS` check and no lock, the check could read the event as scheduled
+  a moment before the organizer's cancel commits.
+- **404, not 403, for someone else's booking (privacy).** A booking says
+  who is going where. If Bob tries `POST /v1/bookings/41/cancel` on Ann's
+  booking and gets `403 FORBIDDEN`, he has learned that booking 41 exists.
+  With 404 he can't tell it apart from an id that was never used. The
+  ownership check sits in the SQL `WHERE`, so both cases are literally the
+  same query result: no row.
+- **The partial unique index lets you rebook.** `bookings_one_active` is a
+  unique index on `(event_id, user_id) WHERE status = 'active'`. Only
+  active rows are in it. Ann books (row 1, active), cancels (row 1 becomes
+  cancelled and leaves the index), books again (row 2, active): allowed.
+  Two *active* rows for Ann on the same event are still impossible. And the
+  cancelled row stays as history, nothing is deleted.
+- **The invariant test.** `seats_booked` is a *denormalized* counter: a copy
+  of "how many active bookings" kept on the event so the gate can check
+  seats in one row. Copies can drift, so every test in the file ends by
+  asserting `seatCountMismatches(db)` is empty (for every event,
+  seats_booked = count of active bookings). One rule checked everywhere
+  catches bugs no single test thought of.
+- **Which button to show is a hint, not a rule.** `bookingAction` uses the
+  browser's clock and a copy of the event that may be a few seconds old.
+  The server re-checks everything in the transaction and the page shows its
+  409 if the hint was wrong.
+
+### Interview lines
+
+- "Cancel is one transaction: lock the event row, then a conditional
+  UPDATE on the booking with `AND status = 'active' RETURNING`; only if a
+  row comes back do I decrement the seat counter. A double-click frees the
+  seat once, and I test it with five concurrent cancels."
+- "Cancel is idempotent: a repeat returns 200 with the cancelled booking.
+  'Already cancelled' is checked before the event's state, so a retry
+  after the event started still succeeds."
+- "Booking and cancel take locks in the same order, event row first. I
+  proved the other order deadlocks with a cancel-and-rebook race test."
+- "Someone else's booking is a 404, the same as a missing one, so the API
+  never confirms who booked what."
+- "The one-active-booking rule is a partial unique index, so cancelled
+  rows don't block rebooking and history is kept."
+- "Every test ends by checking seats_booked equals the number of active
+  bookings: the denormalized counter can't drift silently."
+- "The page asks a small authenticated endpoint, /events/:id/bookings/mine,
+  whether I hold a seat, so the public event GET stays the same for
+  everyone and can be cached."
+
+### Explain-back questions
+
+1. Two cancels of the same booking at once: how many seats get freed and
+   why? *One. Only the UPDATE that flips active to cancelled returns a row,
+   and only that request decrements.*
+2. What does the second cancel return? *200 with the same cancelled
+   booking; no counter changes.*
+3. Why not SELECT the status first and then UPDATE? *Both requests could
+   read "active" before either commits, and both would decrement.*
+4. Why lock the event row before touching the booking? *Booking locks the
+   event first too. Same order everywhere = no circular wait = no
+   deadlock.*
+5. Describe the deadlock with the wrong order. *Cancel holds the booking
+   row and wants the event; rebook holds the event and its INSERT waits on
+   the booking row (unique index). Each waits on the other.*
+6. Bob cancels Ann's booking id. What does he get, and why not 403? *404
+   BOOKING_NOT_FOUND; a 403 would tell him the booking exists.*
+7. The event started 1 minute ago and the booking is active? *409
+   EVENT_STARTED; nothing changes.*
+8. The booking was already cancelled, and the event has since started?
+   *200: already-cancelled is checked first; the user wanted "cancelled"
+   and it is.*
+9. How can Ann book again after cancelling when there's a unique index?
+   *It's partial (`WHERE status = 'active'`); her cancelled row isn't in
+   it.*
+10. What is the invariant test checking? *For every event, seats_booked
+    equals the number of active bookings, after every test.*
+11. How does the page know to show "Cancel booking" after a reload?
+    *It calls GET /v1/events/:id/bookings/mine, which returns the active
+    booking or null.*
+12. Why `{ booking: null }` and not 404 when you hold none? *"No booking"
+    is a normal answer; a 404 already means "no such event" there.*
+13. Why not add "my booking" to GET /v1/events/:id? *That endpoint is
+    public and the same for everyone; per-user data would make it harder
+    to cache and mix public and private data.*
+14. After a cancel, the user replays the original booking's Idempotency-Key.
+    What happens? *The stored 201 comes back (013's rule); to book again
+    they need a new key.*
+15. Where will the live update (018) be published? *After commit, and only
+    when this request actually changed the row; never for a repeat.*

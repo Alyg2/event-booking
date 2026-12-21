@@ -194,6 +194,8 @@ compiled JavaScript.
 | `GET /v1/me/events`    | Needs a token. Your events, cancelled and past ones included, newest start first (ties by id). Query `limit` (1 to 50, default 20), `cursor`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED` |
 | `POST /v1/events/:id/bookings` | Needs a token and an `Idempotency-Key` header (see "Safe retries" below). Books one seat for you (no body; organizers may book their own events). `201` booking + `Location: /v1/bookings/:id`; a repeat of the same key returns the stored `201` and books nothing. `400 IDEMPOTENCY_KEY_REQUIRED` (header missing or empty), `400 VALIDATION_FAILED` (bad id, key over 255 characters or not visible ASCII, or a body with fields), `401 UNAUTHENTICATED`, `422 IDEMPOTENCY_KEY_REUSED` (same key, different request), `404 EVENT_NOT_FOUND`, `409 EVENT_FULL`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 ALREADY_BOOKED` (you already hold an active booking for it) |
 | `GET /v1/bookings/:id` | Needs a token; your own bookings only. `200` booking. `401 UNAUTHENTICATED`; `404 BOOKING_NOT_FOUND` for a booking that doesn't exist *or* isn't yours (never 403, so nobody can learn who booked what) |
+| `POST /v1/bookings/:id/cancel` | Needs a token; your own bookings only. No body. Cancels the booking and frees its seat (`seatsLeft` + 1, event `version` + 1). `200` the cancelled booking (`status: "cancelled"`, `cancelledAt` set). Idempotent: cancelling again is `200` with the same booking and frees nothing. You can book the event again afterwards (a new booking, new `Idempotency-Key`). `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `404 BOOKING_NOT_FOUND` (doesn't exist or isn't yours), `409 EVENT_CANCELLED`, `409 EVENT_STARTED` |
+| `GET /v1/events/:id/bookings/mine` | Needs a token. `200 { "booking": <your active booking> }`, or `200 { "booking": null }` if you hold none. Lets the event page show "Cancel booking" after a reload. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `404 EVENT_NOT_FOUND` |
 
 `user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
 8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
@@ -231,6 +233,8 @@ curl -s -X PATCH localhost:3000/v1/events/1 -H "Authorization: Bearer <accessTok
 curl -si -X POST localhost:3000/v1/events/1/bookings -H "Authorization: Bearer <accessToken>" \
   -H "Idempotency-Key: $(node -e 'console.log(crypto.randomUUID())')"
 curl -s localhost:3000/v1/bookings/1 -H "Authorization: Bearer <accessToken>"
+curl -s localhost:3000/v1/events/1/bookings/mine -H "Authorization: Bearer <accessToken>"
+curl -s -X POST localhost:3000/v1/bookings/1/cancel -H "Authorization: Bearer <accessToken>"
 curl -s -X POST localhost:3000/v1/events/1/cancel -H "Authorization: Bearer <accessToken>"
 ```
 

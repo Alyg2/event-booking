@@ -265,3 +265,29 @@ with `npm run migrate`). Decisions to confirm:
    same key after 24 h) plus the nightly reset. Fine for the demo; a real
    service would add a periodic `DELETE ... WHERE created_at < now() -
    interval '24 hours'` (and an index on `created_at`).
+
+## 014 Cancel booking and rebook
+
+Nothing for you to set up (no migration). Decisions to confirm:
+
+1. **"Do I hold a booking?" = `GET /v1/events/:id/bookings/mine`**, option
+   (a) from 012, but answering `200 { "booking": null }` when you hold none
+   instead of a 404. "No booking" is a normal answer, and a 404 would be
+   confused with "no such event" (which stays `404 EVENT_NOT_FOUND`). It's
+   a separate authenticated endpoint so the public `GET /v1/events/:id`
+   carries no per-user data (safe to cache later). Not in the PRD's API
+   table yet: add it there if you agree.
+2. **Already cancelled wins over the event's state.** Cancelling a booking
+   that is already cancelled is `200`, even if the event has since started
+   or been cancelled. Only an *active* booking gets `409 EVENT_STARTED` /
+   `409 EVENT_CANCELLED`.
+3. **Cancel locks the event row first**, then changes the booking, the same
+   order as booking. The opposite order really deadlocks (Postgres
+   `deadlock detected`, seen when I removed the lock) when you cancel and
+   rebook the same event at the same moment.
+4. **Confirm dialog**: the web page uses the browser's `window.confirm`
+   ("Cancel your booking? Your seat may go to someone else."). Simple, no
+   extra UI; say if you'd rather have an inline "Are you sure?" button.
+5. No component test for the page (that would need @testing-library/react,
+   not on the approved list); the decision logic is in `bookingAction`,
+   which is unit-tested.

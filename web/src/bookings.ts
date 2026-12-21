@@ -53,3 +53,38 @@ export function createBooker(newKey: () => string = () => crypto.randomUUID()) {
     return result;
   };
 }
+
+// Which booking control the event page shows. Like isBookable, only a hint
+// for the UI; the server decides for real.
+// - "cancel": you hold an active booking and the event is still upcoming
+//   and scheduled (the server allows cancelling until the start).
+// - "book" / "login": no booking and the event can be booked; "login" for
+//   a visitor.
+// - "none": nothing to offer (full, started, cancelled).
+export type BookingAction = "cancel" | "book" | "login" | "none";
+
+export function bookingAction(
+  event: PublicEvent,
+  myBooking: Booking | null,
+  loggedIn: boolean,
+  now: Date = new Date(),
+): BookingAction {
+  if (myBooking?.status === "active") {
+    return event.status === "scheduled" && new Date(event.startsAt) > now ? "cancel" : "none";
+  }
+  if (!isBookable(event, now)) return "none";
+  return loggedIn ? "book" : "login";
+}
+
+// Cancel one of my bookings. Safe to repeat: the server answers 200 with
+// the cancelled booking again and frees the seat only once.
+export function cancelBooking(bookingId: number, fetchFn?: typeof fetch): Promise<ApiResult<Booking>> {
+  return apiRequest<Booking>(`/v1/bookings/${bookingId}/cancel`, { method: "POST", fetchFn });
+}
+
+// My active booking for an event, or null. So the page knows to show
+// "Cancel booking" after a reload, not only right after booking.
+export async function getMyBooking(eventId: number, fetchFn?: typeof fetch): Promise<ApiResult<Booking | null>> {
+  const result = await apiRequest<{ booking: Booking | null }>(`/v1/events/${eventId}/bookings/mine`, { fetchFn });
+  return result.ok ? { ...result, data: result.data.booking } : result;
+}
