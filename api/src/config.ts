@@ -6,6 +6,10 @@ const configSchema = z.object({
   JWT_SECRET: z.string().min(32),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0),
   PORT: z.coerce.number().int().positive().default(3000),
+  // Folder of the built web app. Set in production (the Docker image), where
+  // Express serves the web app and the API from one origin. Unset in
+  // development, where Vite serves the web app.
+  WEB_DIST_DIR: z.string().min(1).optional(),
 });
 
 export type Config = z.infer<typeof configSchema>;

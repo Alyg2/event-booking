@@ -3,3 +3,67 @@
 Things only you can do (accounts, real secrets, GitHub settings), plus
 decisions I made on my own that you should confirm. Grouped by issue.
 
+
+## 004 Deploy pipeline
+
+Everything in code is ready (Dockerfile, CI `deploy` job, polling script).
+These steps need your accounts. Do them in this order, **before** merging to
+`main`: until the four GitHub secrets exist, the `deploy` job on `main` fails
+(at the migration step, with "DATABASE_URL is not set").
+
+1. **Neon (Postgres).** Sign up at https://neon.tech, create a project
+   (Postgres 17, pick the region closest to the Render region you'll use,
+   e.g. Frankfurt for both). On the dashboard click **Connect**, turn
+   **Connection pooling OFF** (we want the *direct* host, without `-pooler` in
+   its name: the migration runner's advisory lock needs a real session), and
+   copy the connection string. It must end with `?sslmode=require`. If it also
+   has `&channel_binding=require` and the migration later fails with a channel
+   binding error, delete that part. Keep it somewhere safe; don't paste it in
+   any file in the repo.
+2. **Upstash (Redis).** Sign up at https://upstash.com, create a Redis
+   database (free, same region). Copy the **`rediss://`** URL (two s's = TLS)
+   that includes the password, e.g. `rediss://default:<password>@<host>:6379`.
+3. **JWT secret.** In a terminal run
+   `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
+   Use this value only in Render (a different one from your local `.env`).
+4. **Render (the app).** Sign up at https://render.com with GitHub. **New →
+   Web Service**, pick the `event-booking` repo, then:
+   - Language/runtime: **Docker** (it finds the `Dockerfile` at the root).
+   - Branch: `main`. Region: same as Neon. Instance type: **Free**.
+   - Environment variables: `DATABASE_URL` = the Neon string, `REDIS_URL` =
+     the Upstash URL, `JWT_SECRET` = the value from step 3,
+     `TRUST_PROXY_HOPS` = `1`. Don't set `PORT` (Render sets it) or
+     `WEB_DIST_DIR` (the image sets it).
+   - Advanced → **Health Check Path**: `/v1/health`.
+   - Advanced → **Auto-Deploy**: **Off**. Only CI deploys, so migrations
+     always run first.
+   - Create it. Render does one first deploy right away; that's fine.
+5. **Render deploy hook and API key.**
+   - In the service: **Settings → Deploy Hook**, copy the URL (it contains a
+     secret key; treat it like a password).
+   - The service id is in the dashboard URL: `https://dashboard.render.com/web/srv-…`
+     → the `srv-…` part.
+   - **Account Settings → API Keys → Create API Key**, copy it.
+6. **GitHub secrets.** In the repo: **Settings → Secrets and variables →
+   Actions → New repository secret**, four times:
+   - `NEON_DATABASE_URL` = the Neon string (same as Render's `DATABASE_URL`)
+   - `RENDER_DEPLOY_HOOK_URL` = the deploy hook URL
+   - `RENDER_API_KEY` = the API key
+   - `RENDER_SERVICE_ID` = `srv-…`
+7. **Merge to `main`** (via a PR from `build-all`). In the Actions tab, the
+   `deploy` job should show the migrations, then "deploy …: build_in_progress"
+   lines, then "deploy is live".
+8. **Check it:** open `https://<your-service>.onrender.com/` (the web page
+   says "API is up. Database: ok. Redis: ok.") and
+   `https://<your-service>.onrender.com/v1/health` (200). The first request
+   after the service has been idle can take about a minute (free-tier cold
+   start). Then tick the remaining boxes in `issues/done/004-deploy-pipeline.md`.
+
+Decisions to confirm:
+- `TRUST_PROXY_HOPS=1` for Render: Render's load balancer is the one proxy we
+  count; it appends the real client address to `X-Forwarded-For`. If, once
+  the rate limiter exists, all requests seem to share one IP (a Render proxy
+  address), we'd raise it; that's worth one quick look in the logs after the
+  first deploy with rate limiting.
+- I added an `image` CI job that builds the Dockerfile on every push, so a
+  broken Dockerfile shows up before `main`. Costs about a minute of CI.

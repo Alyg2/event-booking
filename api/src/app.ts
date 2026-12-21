@@ -14,12 +14,24 @@ type AppDeps = {
   // Folder of the built web app. Set in production (single origin); in
   // development Vite serves the web app itself.
   webDistDir?: string;
+  // How many proxies sit in front of the app (Render: 1). Express then takes
+  // the client IP from X-Forwarded-For, counting that many entries from the
+  // right, which are the ones our proxies wrote. Default 0: trust no header.
+  // Never `true`: that trusts the leftmost entry, which the client can fake.
+  trustProxyHops?: number;
 };
 
 // Builds the app without starting a server, so tests can call it with Supertest
 // and pass in their own dependencies.
-export function createApp({ logger, db, redis, webDistDir }: AppDeps): express.Express {
+export function createApp({
+  logger,
+  db,
+  redis,
+  webDistDir,
+  trustProxyHops = 0,
+}: AppDeps): express.Express {
   const app = express();
+  app.set("trust proxy", trustProxyHops);
 
   app.use(helmet());
   app.use(express.json());

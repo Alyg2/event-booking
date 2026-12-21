@@ -21,6 +21,7 @@ api/     Express API (npm workspace)
 web/     React app (npm workspace)
 docs/    idea, PRD and design doc
 issues/  task list, one file per issue (done ones in issues/done/)
+scripts/ CI helper scripts (deploy polling)
 ```
 
 ## Run it locally
@@ -113,6 +114,59 @@ because they share that database. To point tests elsewhere, set
 
 GitHub Actions runs `npm run typecheck` and `npm run test` on every push, with
 Postgres 17 and Redis 7 service containers (`.github/workflows/ci.yml`).
+
+## Production and deploy
+
+Production is one Docker container on Render's free tier, with Neon
+(Postgres) and Upstash (Redis). Express serves both the API (`/v1`) and the
+built web app, so the browser talks to a single HTTPS origin.
+
+> **Cold start:** the free tier puts the service to sleep after about 15
+> minutes without traffic. The first request after that wakes it up and can
+> take about a minute. Later requests are fast.
+
+**How a change reaches production.** Every push runs the `check` job
+(typecheck + tests) and the `image` job (builds the Dockerfile). A push to
+`main` then also runs `deploy` (`.github/workflows/ci.yml`):
+
+1. `npm run migrate -w api` against Neon. A failing migration stops here, and
+   nothing is deployed.
+2. Trigger Render's deploy hook (Render builds the same Dockerfile).
+3. `scripts/wait-for-render-deploy.sh` polls Render's API until the deploy is
+   `live`, and fails the workflow if it fails or takes over 15 minutes. If a
+   deploy fails, Render keeps the old version serving.
+
+`concurrency: deploy-main` makes a second push wait for the running deploy
+instead of overlapping it. Render's own auto-deploy is turned off, so the
+only way to deploy is through CI, after the migrations. Setup steps for the
+accounts and secrets: [docs/todo-for-aly.md](docs/todo-for-aly.md).
+
+Production environment variables (set in Render, never in git):
+`DATABASE_URL` (Neon, direct connection, `sslmode=require`), `REDIS_URL`
+(Upstash, `rediss://`), `JWT_SECRET`, `TRUST_PROXY_HOPS=1` (Render's proxy is
+the one hop in front of the app). Render sets `PORT` itself. The image sets
+`WEB_DIST_DIR`.
+
+### Run the production image locally
+
+With docker-compose's Postgres and Redis running and your `.env` filled in:
+
+```
+docker build -t event-booking:local .
+docker run --rm -e DATABASE_URL=postgres://event_booking:event_booking@host.docker.internal:5432/event_booking event-booking:local node dist/cli/migrate.js
+docker run --rm -p 3001:3000 --env-file .env \
+  -e DATABASE_URL=postgres://event_booking:event_booking@host.docker.internal:5432/event_booking \
+  -e REDIS_URL=redis://host.docker.internal:6379/0 \
+  event-booking:local
+```
+
+Then open http://localhost:3001 (the web page) and
+http://localhost:3001/v1/health. Inside a container `localhost` is the
+container itself, so the URLs use `host.docker.internal` (Docker Desktop's
+name for your machine; on Linux add `--add-host=host.docker.internal:host-gateway`).
+`-e` values override the ones from `--env-file`. The image runs as the
+unprivileged `node` user and contains only production dependencies and
+compiled JavaScript.
 
 ## API so far
 

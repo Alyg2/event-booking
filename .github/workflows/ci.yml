@@ -1,5 +1,7 @@
 name: CI
 
+# Every push runs the checks. Only a push to main also deploys, and only after
+# the checks pass.
 on: push
 
 jobs:
@@ -42,3 +44,68 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run test
+
+  # Build the production image on every push, so a broken Dockerfile is
+  # caught before main, not by Render. (Render builds its own copy from the
+  # same Dockerfile.)
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t event-booking:ci .
+
+  deploy:
+    # Only main deploys, and only when the checks and the image build passed.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One deploy at a time. A second push to main waits for the first deploy
+    # to finish instead of cancelling it halfway (half-run migrations or two
+    # deploys racing each other).
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      # Migrations first, while the old code is still serving. Migrations are
+      # backward compatible (expand/contract), so the old code keeps working
+      # on the new schema. If a migration fails, the job stops here and
+      # nothing is deployed.
+      - name: Migrate the production database (Neon)
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: npm run migrate -w api
+
+      # The deploy hook starts a deploy and answers at once with its id.
+      # The hook URL contains a secret key: never echo it or the response.
+      - name: Trigger the Render deploy
+        id: trigger
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          response=$(curl -sS --fail -X POST "$RENDER_DEPLOY_HOOK_URL")
+          deploy_id=$(jq -r '.deploy.id // empty' <<<"$response")
+          if [ -z "$deploy_id" ]; then
+            echo "::error::The Render deploy hook answered without a deploy.id; cannot follow the deploy."
+            exit 1
+          fi
+          echo "deploy_id=$deploy_id" >> "$GITHUB_OUTPUT"
+
+      # Poll until the deploy is live; fail the workflow if it fails or
+      # takes too long.
+      - name: Wait for the deploy to go live
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          # Passed through env, not pasted into the script, so a strange value
+          # can't be run as shell code.
+          DEPLOY_ID: ${{ steps.trigger.outputs.deploy_id }}
+        run: bash scripts/wait-for-render-deploy.sh "$DEPLOY_ID"

@@ -127,3 +127,137 @@ substitute: read an entry, then answer its questions without looking.
 8. What is expand/contract, and why do we need it? *Change the schema in
    backward-compatible steps (add, migrate code, later drop), because
    migrations run before the new code is live.*
+
+---
+
+## 004 Deploy pipeline
+
+### What was built
+
+- `Dockerfile`: two stages, both `node:22-slim` (Debian, so bcrypt's native
+  module builds and runs cleanly; Alpine uses a different C library).
+  - Stage 1 (`build`) copies only the `package.json` files and the lockfile,
+    runs `npm ci`, then copies the source and runs `npm run build -w web`
+    (Vite → `web/dist`) and `npm run build -w api` (tsc → `api/dist`).
+  - Stage 2 (the image that runs) installs production dependencies only
+    (`npm ci --omit=dev -w api`), copies `api/dist`, `api/migrations` and
+    `web/dist` from stage 1, sets `NODE_ENV=production` and
+    `WEB_DIST_DIR=/app/web/dist`, switches to `USER node`, and runs
+    `node dist/index.js`. No TypeScript, no Vite, no tests inside.
+- `.dockerignore`: keeps `node_modules`, `dist`, `.git` and every `.env*`
+  (except `.env.example`) out of the build context, so a secret can never be
+  copied into an image layer by accident.
+- `api/tsconfig.build.json` + scripts `build` / `start` in
+  `api/package.json`: compile `src/` to `dist/`, leaving out `*.test.ts` and
+  `src/testing`. The compiled migration CLI is `node dist/cli/migrate.js`.
+- `api/src/config.ts`: optional `WEB_DIST_DIR`. `api/src/index.ts` passes it
+  and `TRUST_PROXY_HOPS` to `createApp`.
+- `api/src/app.ts`: `app.set("trust proxy", trustProxyHops)` (default 0).
+  Before this issue the variable was validated but never used. Tests in
+  `app.test.ts`: by default a client-sent `X-Forwarded-For` is ignored; with
+  1 hop, `req.ip` is the entry the proxy appended. (Serving `web/dist` with
+  an SPA fallback already existed from issue 002.)
+- `.github/workflows/ci.yml`: the `check` job is unchanged (every push). New
+  `image` job: `docker build` on every push. New `deploy` job: only for pushes
+  to `main`, `needs: [check, image]`, `concurrency: deploy-main`, then
+  migrate Neon → trigger Render's deploy hook → wait for the deploy.
+- `scripts/wait-for-render-deploy.sh`: polls
+  `GET /v1/services/{service}/deploys/{deploy}` every 10 s; exits 0 on `live`,
+  1 on `build_failed` / `update_failed` / `canceled` / `deactivated` /
+  `pre_deploy_failed` or after 15 minutes. A failed HTTP request is retried,
+  not treated as a failed deploy.
+- `README.md`: "Production and deploy" (pipeline, cold start, env vars, run
+  the image locally). `docs/todo-for-aly.md`: account and secret setup.
+
+### Concepts, with examples
+
+- **Multi-stage build.** Stage 1 has everything needed to *build* (TypeScript,
+  Vite, dev dependencies); stage 2 copies out only the results. Example: the
+  final image's `node_modules` is about 18 MB of runtime packages, with no
+  compiler or test runner an attacker could use.
+- **Layer caching.** Docker caches each step and reuses it while its inputs
+  are unchanged. Copying `package.json` + lockfile *before* the source means
+  a code-only change skips the slow `npm ci` step. Copy the source first and
+  every edit would reinstall everything.
+- **Immutable artifact.** The image is built once from a commit and run
+  unchanged. Configuration comes from environment variables at start time,
+  so the same image runs on your laptop (pointing at docker-compose) and on
+  Render (pointing at Neon/Upstash). We proved that locally: same image,
+  different `DATABASE_URL`.
+- **Run as non-root.** `USER node` means a bug that lets someone run code in
+  the container doesn't give them root inside it.
+- **Migrations before deploy.** CI migrates Neon first, while the old code is
+  still serving; only then does the new code start. If the migration fails,
+  nothing is deployed. This is why every migration must work with the old
+  code too (expand/contract, from issue 003).
+- **Deploy gating and polling.** The deploy hook only *starts* a deploy and
+  answers at once ("deploy dep-123 created"). CI asks Render every 10 s
+  "is dep-123 live yet?" so a deploy that crashes on start turns the
+  workflow red. Render keeps the old version serving when a deploy fails, so
+  users see the old version, and we see red in GitHub.
+- **Concurrency groups.** `concurrency: deploy-main` with
+  `cancel-in-progress: false`: two quick pushes to `main` run their deploys
+  one after the other. Without it, push B's migration could run while push
+  A's deploy is half done, or the two deploys could finish in the wrong order.
+  We don't cancel, because cancelling halfway through a migration or deploy
+  leaves things in an unclear state.
+- **Trust proxy hops.** On Render the request goes browser → Render proxy →
+  our app, so the TCP peer is always the proxy. The proxy appends the
+  address it saw to `X-Forwarded-For`. With `trust proxy = 1`, Express takes
+  the rightmost entry (written by our proxy). Example: the client sends
+  `X-Forwarded-For: 6.6.6.6` to fake an IP; the proxy makes it
+  `6.6.6.6, 203.0.113.9`; `req.ip` is `203.0.113.9`. With `true`, Express
+  would believe the leftmost `6.6.6.6`, and anyone could dodge the rate
+  limiter by changing a header.
+- **Secrets in environment variables.** Real values live only in Render's
+  and GitHub's secret settings. GitHub masks them in logs; the workflow
+  never echoes them; `.dockerignore` keeps `.env` out of images.
+- **Free-tier cold starts.** Render's free service sleeps after ~15 minutes
+  idle; the next request waits while the container starts (about a minute).
+  Neon's free compute also suspends, adding a second or two. Fine for a
+  portfolio demo, not for a paid product.
+- **Graceful shutdown in containers.** A redeploy sends `SIGTERM`; our
+  handler stops taking requests, finishes in-flight ones and closes Postgres
+  and Redis. Checked locally with `docker stop` (logged "shutdown complete").
+
+### Interview lines
+
+- "One image, two stages: build with dev tools, run with production
+  dependencies only, as a non-root user. The same image runs locally and in
+  production; only environment variables differ."
+- "On main, CI runs the tests, migrates the database, triggers the deploy,
+  and then polls the deploy until it's live. A failed migration or a failed
+  deploy turns the pipeline red, and the old version keeps serving."
+- "Auto-deploy is off on Render, so code can't go live before its
+  migrations."
+- "A concurrency group serialises deploys; I don't cancel in-progress ones
+  because half a migration is worse than waiting."
+- "I set `trust proxy` to the exact number of hops, never `true`, so
+  `X-Forwarded-For` can't be spoofed to get around rate limits."
+
+### Explain-back questions
+
+1. Why copy `package.json` and the lockfile before the source in the
+   Dockerfile? *So Docker can reuse the cached `npm ci` layer when only code
+   changed.*
+2. What's in the final image, and what isn't? *Compiled JS, migrations, the
+   built web app, production dependencies. No TypeScript, Vite, tests or
+   `.env`.*
+3. Why run migrations before deploying, not when the app starts? *A failed
+   migration then stops the deploy before new code runs, and only one runner
+   (CI) migrates. The old code must keep working on the new schema.*
+4. Why poll Render after the deploy hook? *The hook only starts the deploy;
+   without polling, CI would be green even if the new version never came up.*
+5. What does `cancel-in-progress: false` protect against? *Killing a deploy
+   or migration halfway when a newer push arrives.*
+6. Why turn Render's auto-deploy off? *Otherwise Render would deploy every
+   push to main immediately, possibly before CI has run the migrations or
+   the tests.*
+7. With `TRUST_PROXY_HOPS=1`, a client sends `X-Forwarded-For: 1.2.3.4`.
+   What is `req.ip`? *The address Render's proxy appended (the real one),
+   not `1.2.3.4`.*
+8. Why does Neon need the direct connection, not the pooled one? *The
+   migration runner holds a session-level advisory lock; a transaction
+   pooler can move you to another server connection between statements.*
+9. Why is the first request after a quiet hour slow? *Free-tier cold start:
+   Render stopped the container and has to start it again.*

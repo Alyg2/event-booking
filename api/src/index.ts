@@ -33,7 +33,13 @@ const redis = new Redis(config.REDIS_URL);
 // ioredis reconnects by itself; log errors instead of letting them go unhandled.
 redis.on("error", (err) => logger.warn("redis error", { err }));
 
-const app = createApp({ logger, db, redis });
+const app = createApp({
+  logger,
+  db,
+  redis,
+  webDistDir: config.WEB_DIST_DIR,
+  trustProxyHops: config.TRUST_PROXY_HOPS,
+});
 
 // Express 5 calls this both on success and on failure (e.g. port in use),
 // passing the error in the second case.

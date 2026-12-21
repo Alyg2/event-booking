@@ -48,6 +48,11 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...validEnv, JWT_SECRET: secret })).not.toThrow(secret);
   });
 
+  it("accepts an optional WEB_DIST_DIR (the built web app, set in production)", () => {
+    expect(loadConfig(validEnv).WEB_DIST_DIR).toBeUndefined();
+    expect(loadConfig({ ...validEnv, WEB_DIST_DIR: "/app/web/dist" }).WEB_DIST_DIR).toBe("/app/web/dist");
+  });
+
   it("rejects a negative TRUST_PROXY_HOPS", () => {
     expect(() => loadConfig({ ...validEnv, TRUST_PROXY_HOPS: "-1" })).toThrow(/TRUST_PROXY_HOPS/);
   });

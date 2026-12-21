@@ -1,0 +1,12 @@
+{
+  // Compiles the API to dist/ for production (the Docker image). Tests and
+  // test helpers stay out of the build.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "src"
+  },
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts", "src/testing"]
+}

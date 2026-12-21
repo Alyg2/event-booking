@@ -19,6 +19,34 @@ afterAll(async () => {
   redis.disconnect();
 });
 
+// req.ip is what the rate limiter will key on, so it must be the client's
+// address, not the proxy's, and must not be spoofable.
+describe("client IP behind proxies (TRUST_PROXY_HOPS)", () => {
+  function appWithIpRoute(trustProxyHops?: number) {
+    const ipApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, trustProxyHops });
+    ipApp.get("/ip", (req, res) => {
+      res.json({ ip: req.ip });
+    });
+    return ipApp;
+  }
+
+  it("ignores X-Forwarded-For by default, so a client can't fake its IP", async () => {
+    const res = await request(appWithIpRoute()).get("/ip").set("X-Forwarded-For", "203.0.113.9");
+
+    expect(res.body.ip).not.toBe("203.0.113.9");
+  });
+
+  it("with 1 hop (Render), uses the address the proxy appended, not one the client sent", async () => {
+    // The client sent "6.6.6.6" itself; Render's proxy appended the real
+    // address it saw, "203.0.113.9".
+    const res = await request(appWithIpRoute(1))
+      .get("/ip")
+      .set("X-Forwarded-For", "6.6.6.6, 203.0.113.9");
+
+    expect(res.body.ip).toBe("203.0.113.9");
+  });
+});
+
 describe("app", () => {
   it("returns a JSON 404 for unknown /v1 routes", async () => {
     const res = await request(app).get("/v1/evnts");
