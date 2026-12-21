@@ -132,3 +132,24 @@ Nothing needs your accounts. Decisions to confirm:
    `docker compose stop redis`, try again: you get 401s (fail open) and one
    `rate limiter failing open` warning per minute in the API log.
    `docker compose start redis` afterwards.
+
+## 008 Create and view event
+
+Nothing needs your accounts. Decisions to confirm:
+
+1. **Malformed event ids are 400, not 404.** `GET /v1/events/abc` (or `0`, or
+   `99999999999`, too big for the id column) returns `400 VALIDATION_FAILED`,
+   like every other schema failure; an unknown valid id is
+   `404 EVENT_NOT_FOUND`. The web page shows "Event not found" for both. The
+   alternative is 404 for both ("no such event"); say if you prefer it.
+2. **The event includes `organizer: { id, displayName }`** so the page can
+   say who organizes it. Never the email.
+3. **The list indexes were created now**, in `0003_create_events.sql`,
+   instead of in issues 009 and 010.
+4. **`description` is trimmed** like title and location.
+5. **Try it by hand** (`npm run dev`): log in, click **My events**, create an
+   event, and you land on its page with the time in your timezone. Open
+   `/events/999` for the not-found page. To see the badge:
+   `docker compose exec postgres psql -U event_booking event_booking -c "UPDATE events SET status='cancelled', cancelled_at=now() WHERE id=1"`
+   (a by-hand change to *data* for a demo; schema changes still only go
+   through migrations).

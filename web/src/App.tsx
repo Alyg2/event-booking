@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { logOut, restoreSession, type User } from "./auth";
 import { Link, usePath } from "./Link";
+import { EventPage } from "./pages/EventPage";
 import { HomePage } from "./pages/HomePage";
 import { LoginPage } from "./pages/LoginPage";
+import { MyEventsPage } from "./pages/MyEventsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { matchRoute, navigate } from "./router";
 
@@ -47,6 +49,7 @@ export function App() {
         <nav>
           {user ? (
             <>
+              <Link to="/my-events">My events</Link>
               <span>Logged in as {user.displayName}</span>
               <button type="button" onClick={() => void handleLogOut()}>
                 Log out
@@ -60,6 +63,8 @@ export function App() {
       <main>
         {route.name === "home" && <HomePage />}
         {route.name === "login" && <LoginPage onLoggedIn={handleLoggedIn} />}
+        {route.name === "event" && <EventPage id={route.id} />}
+        {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}
         {route.name === "notFound" && <NotFoundPage />}
       </main>
     </>

@@ -71,6 +71,7 @@ label {
 }
 
 input,
+textarea,
 button {
   font: inherit;
   padding: 0.4rem 0.6rem;
@@ -83,4 +84,40 @@ button {
 [role="alert"] {
   color: #b42318;
   margin: 0;
+}
+
+form h3 {
+  margin: 0;
+}
+
+.event dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+}
+
+.event dt {
+  font-weight: 600;
+}
+
+.event dd {
+  margin: 0;
+}
+
+/* Keep the organizer's line breaks; it's still plain text. */
+.event-description {
+  white-space: pre-wrap;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.1rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  vertical-align: middle;
+}
+
+.badge-cancelled {
+  background: #fde8e7;
+  color: #b42318;
 }

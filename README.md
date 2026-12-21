@@ -185,6 +185,8 @@ compiled JavaScript.
 | `POST /v1/auth/refresh` | Needs the refresh cookie. `200 { accessToken }` + a rotated cookie. `401 UNAUTHENTICATED` (and the cookie is cleared) if it is missing, unknown, expired or reused |
 | `POST /v1/auth/logout` | Revokes the refresh cookie's token and clears the cookie. Always `204` |
 | `GET /v1/me`           | Needs `Authorization: Bearer <accessToken>`. `200` user. `401 UNAUTHENTICATED` if the token is missing, invalid or expired |
+| `POST /v1/events`      | Needs a token. Body `{ title, description?, location, startsAt, totalSeats }`. `201` event + `Location: /v1/events/:id`. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED` |
+| `GET /v1/events/:id`   | Public. `200` event. `404 EVENT_NOT_FOUND`; `400 VALIDATION_FAILED` if the id isn't a positive whole number in range |
 
 `user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
 8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
@@ -192,12 +194,27 @@ compiled JavaScript.
 characters. Access tokens are HS256 JWTs that expire after 15 minutes; the
 web app keeps them in memory only.
 
+An event is `{ id, organizer: { id, displayName }, title, description,
+location, startsAt, totalSeats, seatsLeft, status, version,
+detailsChangedAt, cancelledAt, createdAt, updatedAt }`. Limits: title 1 to
+120 characters, description up to 5000, location 1 to 200 (all trimmed),
+`totalSeats` a whole number from 1 to 10000. `startsAt` must be in the future
+and must say its timezone: `2027-01-15T19:30:00Z` or
+`2027-01-15T19:30:00+01:00`, never `2027-01-15T19:30` (the API doesn't guess).
+Every timestamp comes back in UTC (`...Z`); the web app shows it in the
+viewer's own timezone. `status` is `scheduled` or `cancelled`; `version`
+goes up by one on every change to the event.
+
 Try it with curl while `npm run dev -w api` is running:
 
 ```sh
 curl -s -X POST localhost:3000/v1/auth/signup -H 'Content-Type: application/json' \
   -d '{"email":"you@example.com","password":"correct horse","displayName":"You"}'
 curl -s localhost:3000/v1/me -H "Authorization: Bearer <accessToken from above>"
+curl -si -X POST localhost:3000/v1/events -H "Authorization: Bearer <accessToken>" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Jazz night","location":"The Blue Room","startsAt":"2027-01-15T19:30:00+01:00","totalSeats":40}'
+curl -s localhost:3000/v1/events/1
 ```
 
 Every error uses one format:

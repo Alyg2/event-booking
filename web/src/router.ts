@@ -29,12 +29,20 @@ export function matchPath(pattern: string, path: string): Params | null {
   return params;
 }
 
-// The screens. Later issues add events, my bookings and my events here.
-export type Route = { name: "home" } | { name: "login" } | { name: "notFound" };
+// The screens. Later issues add my bookings here.
+export type Route =
+  | { name: "home" }
+  | { name: "login" }
+  | { name: "event"; id: string }
+  | { name: "myEvents" }
+  | { name: "notFound" };
 
 export function matchRoute(path: string): Route {
   if (matchPath("/", path)) return { name: "home" };
   if (matchPath("/login", path)) return { name: "login" };
+  const event = matchPath("/events/:id", path);
+  if (event?.id) return { name: "event", id: event.id };
+  if (matchPath("/my-events", path)) return { name: "myEvents" };
   return { name: "notFound" };
 }
 

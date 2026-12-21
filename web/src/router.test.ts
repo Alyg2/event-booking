@@ -35,6 +35,11 @@ describe("matchRoute", () => {
     expect(matchRoute("/login")).toEqual({ name: "login" });
   });
 
+  it("knows the event page and My events", () => {
+    expect(matchRoute("/events/42")).toEqual({ name: "event", id: "42" });
+    expect(matchRoute("/my-events")).toEqual({ name: "myEvents" });
+  });
+
   it("falls back to not found", () => {
     expect(matchRoute("/nope")).toEqual({ name: "notFound" });
   });

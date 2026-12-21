@@ -933,3 +933,183 @@ substitute: read an entry, then answer its questions without looking.
     ends; 0 would invite a retry that still lands in this window.*
 15. How do the tests check "15 minutes later" without waiting? *The limiter
     uses the app's injected clock; `setNow` moves it to the next window.*
+
+## 008 Create and view event
+
+### What was built
+
+- `api/migrations/0003_create_events.sql`: the `events` table, with every
+  column from the PRD.
+  - `organizer_id` references `users` (a foreign key, FK). No `ON DELETE
+    CASCADE`: deleting a user must never make their events, and everyone's
+    bookings for them, silently disappear.
+  - `starts_at` is `timestamptz`: an instant, stored internally in UTC.
+  - `seats_booked` (default 0) is the denormalized counter of active
+    bookings; `status` defaults to `scheduled`; `version` starts at 1.
+    `version` is `integer`, not the PRD's `bigint`, because pg returns
+    bigint as a string (same reason as the ids).
+  - `details_changed_at` and `cancelled_at` are empty until issue 011.
+  - Named CHECK constraints: `events_total_seats_range` (1 to 10000),
+    `events_seats_booked_within_total` (0 ≤ seats_booked ≤ total_seats; issue
+    011 turns its error into 409 `SEATS_BELOW_BOOKED`), `events_status_check`
+    (`scheduled` or `cancelled`), `events_cancelled_consistent` (cancelled
+    exactly when `cancelled_at` is set), and length checks on title (1–120),
+    description (≤ 5000) and location (1–200).
+  - The two list indexes from the PRD, created now with the table:
+    `(starts_at, id)` for the public list and `(organizer_id, starts_at DESC,
+    id)` for My events (which also serves the foreign key).
+- `api/src/events/schemas.ts`: the zod schemas.
+  - `createEventSchema(now)`: title, location trimmed and length-checked,
+    description optional (default `''`), `startsAt` an ISO 8601 date-time
+    **with** `Z` or an offset (`z.iso.datetime({ offset: true })`) that is
+    after the app's clock, `totalSeats` a whole number 1–10000. It takes the
+    clock as a parameter so "in the future" uses the same injected clock as
+    token expiry, and tests can move it. Unknown fields (`seatsBooked`,
+    `organizerId`, `status`) are dropped.
+  - `eventIdSchema`: the `:id` in the URL. Digits only, no leading zero, at
+    most 2,147,483,647 (the integer column's maximum). Without the upper
+    bound, `/v1/events/99999999999` would make Postgres throw "out of range
+    for type integer", a 500. `z.coerce.number()` was avoided because it
+    accepts `" 1"`, `"1e3"` and `"0x10"`.
+- `api/src/events/service.ts`: the events service (PRD deep module #4), so
+  far `create` and `getOne`.
+  - `PUBLIC_EVENT_SELECT` + `toPublicEvent(row)`: **the one public read
+    path**. Every public read starts from this SELECT (events joined to
+    users for the organizer's display name) and maps rows with this
+    function. A later rule such as "hide events of banned organizers" goes
+    in one spot.
+  - `toPublicEvent` turns snake_case columns into the camelCase JSON the
+    API speaks, computes `seatsLeft = total_seats - seats_booked`, and turns
+    timestamps into ISO UTC strings. It includes `organizer: { id,
+    displayName }` and never the email.
+  - `create` inserts with parameters `$1..$6` and passes `startsAt` as the
+    client's string, so Postgres parses the offset itself (and keeps
+    microseconds). Then it reads the row back through `getOne`, so the 201
+    body is byte for byte what `GET` returns. (Two queries; a CTE could do
+    it in one, but this keeps one read path.)
+- `api/src/events/routes.ts`: `POST /v1/events` (behind `requireAuth`; the
+  organizer is the token's user, never a body field; 201 + `Location:
+  /v1/events/:id`) and `GET /v1/events/:id` (public; 404 `EVENT_NOT_FOUND`).
+- `api/src/app.ts`: builds the events service and mounts the router.
+- `web/src/events.ts`: the `PublicEvent` type, `getEvent` and `createEvent`
+  (through the existing API client), `localInputToIso` (turns the
+  `datetime-local` input's "2027-01-15T19:30" into a UTC instant, reading it
+  as the browser's local time; refuses malformed values and dates like 30
+  February), and `formatEventTime` (`Intl.DateTimeFormat` in the viewer's
+  locale and timezone, plus the zone's short name, e.g. "CET").
+- `web/src/router.ts`: routes `event` (`/events/:id`) and `myEvents`
+  (`/my-events`).
+- `web/src/pages/EventPage.tsx`: title, a "Cancelled" badge, when (in your
+  timezone), where, seats left, organizer, description. 404 (and 400) show
+  the not-found page; a late response for an old id is ignored.
+- `web/src/pages/MyEventsPage.tsx`: the create form. Not logged in = a link
+  to `/login`. On success it navigates to the new event's page; on failure
+  it shows the API's message, which names the field
+  (`startsAt: Must be in the future`).
+- `web/src/pages/NotFoundPage.tsx`: takes an optional title ("Event not
+  found"). `web/src/App.tsx`: a **My events** link in the header and the two
+  new screens. `web/src/styles.css`: event layout and the badge.
+- Tests: `events/schemas.test.ts` (10), `events/migration.test.ts` (9, the
+  constraints checked with direct SQL), `events/routes.test.ts` (12),
+  `web/src/events.test.ts` (7), and one more router test.
+
+### Concepts, with examples
+
+- **Validation at the edge vs constraints in the database.** zod at the API
+  gives a friendly 400 that names the field (`totalSeats: Must be at most
+  10000`). The CHECK constraints are the last line of defence: a seed
+  script, a bug in a later handler, or someone in `psql` still can't store
+  `total_seats = 0` or `seats_booked = 11` of 10. Two layers, two jobs: the
+  edge is for helpful messages; the database is for "impossible, whoever
+  asks". `NOT NULL` and the foreign key are the same idea: no event without
+  a title or with an organizer who doesn't exist.
+- **Named constraints.** `CONSTRAINT events_seats_booked_within_total CHECK
+  (...)`. When it fires, Postgres reports code `23514` *and* that name, so
+  the app can map exactly that one to 409 `SEATS_BELOW_BOOKED` (issue 011)
+  and leave any other violation as a 500 bug.
+- **UTC storage, local display.** The database stores an instant:
+  "2027-01-15 18:30 UTC". Aly in London sees "18:30 GMT", a friend in Tokyo
+  sees "03:30 GMT+9" the next day. Same moment, two clocks. Storing local
+  times ("19:30", no zone) would make the Tokyo viewer arrive at the wrong
+  time.
+- **ISO 8601 with an offset, and why the API never guesses.**
+  `2027-01-15T19:30:00+01:00` and `2027-01-15T18:30:00Z` are the same
+  instant. `2027-01-15T19:30` is not an instant at all: 19:30 in which
+  city? A server guessing "probably UTC" or "probably the server's zone" is
+  wrong for someone, silently. So the API refuses it (400), and the browser,
+  which does know the user's timezone, converts the form's local time
+  before sending.
+- **Denormalized counter (`seats_booked`).** The "true" number of booked
+  seats is the count of active bookings, but counting on every page view is
+  slow, and the booking gate needs one row to lock and check (`WHERE
+  seats_booked < total_seats`). So we keep a copy on the event row and
+  update it in the same transaction as the booking (issue 012). The cost:
+  every code path that changes bookings must keep it in step; tests will
+  assert it always equals the real count.
+- **The `version` column.** A number that goes up on every change to the
+  event. Live updates (issue 015) carry it, so if messages arrive out of
+  order ("version 7: 3 seats left" after "version 8: 2 seats left") the
+  browser keeps 8 and drops 7.
+- **REST resource design: 201 + Location.** `POST /v1/events` creates a
+  resource in the `events` collection; the answer is `201 Created`, a
+  `Location: /v1/events/42` header saying where it now lives, and the event
+  itself (so the client needn't fetch it again). Plural noun, HTTP verb for
+  the action, no `/createEvent`.
+- **A single read path.** Every public read goes through
+  `PUBLIC_EVENT_SELECT` + `toPublicEvent`. Example: v2 adds "hide events of
+  banned organizers". With one read path that's one `WHERE` in one place.
+  With five hand-written SELECTs, one gets forgotten and banned events leak
+  through the list but not the page. It also means the email can't leak:
+  the shape is defined once.
+- **Never trust ownership from the body.** The organizer is taken from the
+  verified access token. A body with `organizerId: 7` is ignored (tested),
+  otherwise anyone could create events in someone else's name.
+- **Integer range as input validation.** URL params are strings. The id
+  column holds up to 2,147,483,647; Postgres errors on anything bigger. The
+  schema refuses it first, so a crafted URL is a 400, never a 500.
+
+### Interview lines
+
+- "Validation lives at the edge for good error messages, and the same rules
+  are CHECK constraints in Postgres, so even a bug or a manual query can't
+  store an invalid event."
+- "Timestamps are stored as timestamptz, an instant in UTC. The API only
+  accepts ISO 8601 with an explicit offset, because a time without a zone
+  is ambiguous, and the browser formats it in the viewer's timezone."
+- "seats_booked is a deliberate denormalized counter: one row to read and
+  lock, kept in step inside the booking transaction."
+- "Every public read goes through one SELECT and one mapping function, so a
+  visibility rule or a field we must never expose is handled in one place."
+- "POST returns 201 with a Location header and the created resource; the
+  organizer comes from the token, never from the body."
+
+### Explain-back questions
+
+1. Why have CHECK constraints when zod already validates? *zod gives helpful
+   400s at the API; constraints stop every other path (scripts, bugs,
+   psql) from storing bad data.*
+2. Why name the constraints? *So the app can recognise one specific
+   violation (23514 + name) and map it to a domain error.*
+3. What is wrong with `startsAt: "2027-01-15T19:30"`? *No timezone: it isn't
+   one instant, and the server would have to guess. 400.*
+4. Where does the timezone conversion happen? *In the browser:
+   `localInputToIso` turns the local form value into UTC before sending;
+   `formatEventTime` turns UTC back into the viewer's local time.*
+5. A Tokyo viewer and a London viewer open the same event. What differs?
+   *Only the display; the stored instant is the same.*
+6. Why keep `seats_booked` instead of counting bookings? *One row to read
+   and to lock in the booking gate; counting is slower and harder to lock.*
+7. What's the risk of a denormalized counter? *It can drift if some path
+   forgets to update it; so only the booking and cancel transactions touch
+   it, and tests compare it with the real count.*
+8. What is `version` for? *Ordering live updates: the browser ignores a
+   message older than the one it has.*
+9. What does a create return? *201, `Location: /v1/events/:id`, and the
+   event body.*
+10. Why can't a user create an event for someone else? *The organizer is
+    the token's user; `organizerId` in the body is dropped.*
+11. Why does `GET /v1/events/99999999999` return 400, not 500? *The schema
+    caps ids at the integer column's maximum; Postgres would throw an
+    out-of-range error otherwise.*
+12. What does "one public read path" buy us? *Visibility rules and the
+    public shape (no email) live in one place and can't be forgotten.*
