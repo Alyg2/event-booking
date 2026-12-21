@@ -14,9 +14,9 @@ Make tests safe and automatic. Tests run against a separate test database and Re
 
 - [x] Tests use their own database (e.g. `event_booking_test`) and Redis index 1, configured in one place
 - [x] Vitest runs test files one at a time (`fileParallelism: false`)
-- [ ] GitHub Actions workflow runs `npm run typecheck` and `npm run test` on every push, using Postgres and Redis service containers with the same major versions as docker-compose
+- [x] GitHub Actions workflow runs `npm run typecheck` and `npm run test` on every push, using Postgres and Redis service containers with the same major versions as docker-compose
 - [ ] The workflow is green on the current code
-- [ ] README explains how to run the tests locally
+- [x] README explains how to run the tests locally
 
 ## Blocked by
 
@@ -57,3 +57,10 @@ Left to do:
 - README: update "Tests and type checks" (tests use the separate
   `event_booking_test` database and Redis database 1, created automatically;
   CI runs both checks on every push).
+
+Update (workflow and README done): `.github/workflows/ci.yml` runs `npm ci`,
+`npm run typecheck` and `npm run test` on every push with Postgres 17 and
+Redis 7 service containers. README "Tests and type checks" is updated.
+Typecheck and tests pass locally. Still open: the workflow has never run on
+GitHub. Push the branch, confirm it is green, then tick the "green on the
+current code" box and move this issue to `issues/done/`.

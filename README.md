@@ -76,6 +76,16 @@ npm run test        # all tests, both workspaces
 npm run typecheck   # TypeScript, both workspaces
 ```
 
+Tests never touch your development data. They use a separate Postgres
+database, `event_booking_test`, and Redis database 1. The test database is
+created automatically on the first run, and the test run refuses any target
+whose database name doesn't end in `_test`. Test files run one at a time
+because they share that database. To point tests elsewhere, set
+`TEST_DATABASE_URL` and `TEST_REDIS_URL`.
+
+GitHub Actions runs `npm run typecheck` and `npm run test` on every push, with
+Postgres 17 and Redis 7 service containers (`.github/workflows/ci.yml`).
+
 ## API so far
 
 | Method and path  | What it does                                                                                          |
