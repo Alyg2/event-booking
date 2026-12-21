@@ -108,6 +108,24 @@ describe("migrate", () => {
     expect(await rows("SELECT name FROM widgets")).toEqual([{ name: "fixed" }]);
   });
 
+  it("applies each file exactly once when several runners start at the same moment", async () => {
+    const folder = await writeMigrations(widgets);
+
+    // e.g. two deploys, or CI and a developer, running migrations together.
+    const results = await Promise.all(Array.from({ length: 5 }, () => migrate(databaseUrl, folder)));
+
+    expect(results.flat().sort()).toEqual(["0001_create_widgets.sql", "0002_add_widget.sql"]);
+    expect(await rows("SELECT name FROM widgets")).toEqual([{ name: "first" }]);
+  });
+
+  it("releases the lock when it finishes, even after a failure", async () => {
+    const folder = await writeMigrations({ "0001_broken.sql": "SELECT * FROM no_such_table;" });
+    await expect(migrate(databaseUrl, folder)).rejects.toThrow();
+
+    // Advisory locks show up in pg_locks while held.
+    expect(await rows("SELECT objid FROM pg_locks WHERE locktype = 'advisory'")).toEqual([]);
+  });
+
   it("rolls back the file's changes if recording it fails", async () => {
     // Contrived on purpose: this file records itself, so the runner's own
     // INSERT into schema_migrations hits a duplicate key AFTER the file's SQL
