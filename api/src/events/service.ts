@@ -1,6 +1,13 @@
 import type pg from "pg";
+import { AppError } from "../errors.js";
 import { buildPage, decodeCursor, type Page } from "../pagination.js";
-import { cursorKeySchema, type CreateEventInput, type CursorKey, type ListEventsQuery } from "./schemas.js";
+import {
+  cursorKeySchema,
+  type CreateEventInput,
+  type CursorKey,
+  type ListEventsQuery,
+  type ListMyEventsQuery,
+} from "./schemas.js";
 
 // What anyone (logged in or not) sees of an event. Timestamps are ISO 8601
 // UTC strings; the browser shows them in the viewer's timezone.
@@ -92,6 +99,47 @@ export function publicListScope({ from, to }: Pick<ListEventsQuery, "from" | "to
   return JSON.stringify(["events", from ?? null, to ?? null]);
 }
 
+// A My events cursor belongs to one user's list: ["me/events", 7]. So a
+// cursor from someone else's list (or the public list) is INVALID_CURSOR.
+export function myEventsScope(organizerId: number): string {
+  return JSON.stringify(["me/events", organizerId]);
+}
+
+// One page of My events: the organizer's events, newest start first, ties
+// broken by id ascending (PRD: "(starts_at DESC, id)"). Exported so a test
+// can EXPLAIN the exact SQL and check it uses the organizer index.
+//
+// Keyset with mixed directions: a row comparison like (starts_at, id) <
+// (x, y) only works when every column sorts the same way, and here
+// starts_at goes down while id goes up. So "after the cursor" is spelled
+// out: an earlier start, or the same start and a bigger id. The extra
+// "starts_at <= x" says the same thing in a form the index can use as a
+// start point: jump to (organizer, x) in the index and read on from there.
+export function myEventsPageQuery(
+  organizerId: number,
+  after: CursorKey | null,
+  limit: number,
+): { text: string; values: unknown[] } {
+  const values: unknown[] = [organizerId];
+  let keyset = "";
+  if (after) {
+    values.push(after.startsAt, after.id);
+    keyset = `AND e.starts_at <= $2::timestamptz
+              AND (e.starts_at < $2::timestamptz OR e.id > $3)`;
+  }
+  values.push(limit + 1);
+  return {
+    text: `${PUBLIC_EVENT_SELECT}
+           WHERE e.organizer_id = $1 ${keyset}
+           ORDER BY e.starts_at DESC, e.id
+           LIMIT $${values.length}`,
+    values,
+  };
+}
+
+// The one 404 for events, shared with the routes so GET and cancel match.
+export const eventNotFound = () => new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+
 export type EventsService = {
   // Create an event owned by organizerId. The input is already validated.
   create(organizerId: number, input: CreateEventInput): Promise<PublicEvent>;
@@ -99,6 +147,11 @@ export type EventsService = {
   getOne(id: number): Promise<PublicEvent | null>;
   // The public list, (starts_at, id) ascending, one page at a time.
   listPublic(query: ListEventsQuery): Promise<Page<PublicEvent>>;
+  // The organizer's own events, any status or date, newest start first.
+  listMine(organizerId: number, query: ListMyEventsQuery): Promise<Page<PublicEvent>>;
+  // Cancel an event as userId. Idempotent: an already-cancelled event is
+  // returned as it is. Throws AppError 404 / 403 / 409 EVENT_STARTED.
+  cancel(id: number, userId: number): Promise<PublicEvent>;
 };
 
 export function createEventsService({ db }: { db: pg.Pool }): EventsService {
@@ -170,6 +223,78 @@ export function createEventsService({ db }: { db: pg.Pool }): EventsService {
         toItem: toPublicEvent,
         keyOf: (row): CursorKey => ({ startsAt: row.starts_at_key, id: row.id }),
       });
+    },
+
+    async listMine(organizerId, query) {
+      const scope = myEventsScope(organizerId);
+      const after = query.cursor === undefined ? null : decodeCursor(query.cursor, scope, cursorKeySchema);
+      const { text, values } = myEventsPageQuery(organizerId, after, query.limit);
+      const { rows } = await db.query<PublicEventRow>(text, values);
+      return buildPage({
+        rows,
+        limit: query.limit,
+        scope,
+        toItem: toPublicEvent,
+        keyOf: (row): CursorKey => ({ startsAt: row.starts_at_key, id: row.id }),
+      });
+    },
+
+    async cancel(id, userId) {
+      // Two tries at most: see the end of the loop.
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        // One conditional UPDATE: the check ("mine, scheduled, not started")
+        // and the change happen in a single statement, under the row lock.
+        // Two cancels at the same moment queue on that lock; the second one
+        // re-checks WHERE against the committed row, sees 'cancelled' and
+        // updates nothing. No read-then-write gap for a race to slip into.
+        // status, cancelled_at and version change together, so the CHECK
+        // "cancelled iff cancelled_at is set" always holds. Bookings are
+        // never touched: cancel is a soft delete (a status), not a DELETE.
+        const updated = await db.query<{ id: number }>(
+          `UPDATE events
+           SET status = 'cancelled', cancelled_at = now(), version = version + 1, updated_at = now()
+           WHERE id = $1 AND organizer_id = $2 AND status = 'scheduled' AND starts_at > now()
+           RETURNING id`,
+          [id, userId],
+        );
+        if (updated.rowCount === 1) {
+          // AFTER COMMIT hooks go here, only on a real change (not on the
+          // idempotent repeat below): publish the live update with the new
+          // version (issue 018) and invalidate the public list cache
+          // (issue 019). The UPDATE above is its own transaction, so by this
+          // line it is committed.
+          const event = await getOne(id);
+          if (!event) throw new Error(`event ${id} vanished right after cancel`);
+          return event;
+        }
+
+        // Zero rows: work out which condition failed. The order matters:
+        // existence, then ownership, then state. Ownership comes before
+        // "already cancelled = success", so a stranger never gets a 200.
+        const { rows } = await db.query<{ organizer_id: number; status: string; started: boolean }>(
+          "SELECT organizer_id, status, starts_at <= now() AS started FROM events WHERE id = $1",
+          [id],
+        );
+        const row = rows[0];
+        if (!row) throw eventNotFound();
+        // 403, not 404: every event is public, so saying "not yours" reveals
+        // nothing the stranger couldn't see on the event page.
+        if (row.organizer_id !== userId) {
+          throw new AppError(403, "FORBIDDEN", "Only the organizer can cancel this event");
+        }
+        // Idempotent: cancelling a cancelled event is a success with the
+        // current state, and changes nothing (version stays the same).
+        if (row.status === "cancelled") {
+          const event = await getOne(id);
+          if (!event) throw eventNotFound();
+          return event;
+        }
+        if (row.started) throw new AppError(409, "EVENT_STARTED", "The event has already started");
+        // Mine, scheduled and upcoming, yet the UPDATE matched nothing: the
+        // row changed between the two statements (e.g. an edit moved
+        // starts_at, issue 011). Try once more.
+      }
+      throw new Error(`cancel of event ${id} kept racing with other changes`);
     },
   };
 }

@@ -1301,3 +1301,188 @@ substitute: read an entry, then answer its questions without looking.
 13. Why does the web app still dedupe by id in `appendPage`? *Belt and
     braces: a double click could append the same page twice; React also
     needs unique keys.*
+
+## 010 My events and cancel event
+
+### What was built
+
+- `api/src/events/schemas.ts`: `listMyEventsQuerySchema`, the query of
+  `GET /v1/me/events`: just `limit` (1 to 50, default 20, the shared
+  `limitSchema`) and an optional `cursor`. The cursor key reuses
+  `cursorKeySchema` (`{ startsAt, id }`), because My events sorts on the
+  same two columns as the public list.
+- `api/src/events/service.ts`:
+  - `myEventsScope(organizerId)`: the cursor scope, `["me/events", 7]`.
+    The user id is part of it, so a cursor from someone else's My events
+    (or from the public list) is `400 INVALID_CURSOR`.
+  - `myEventsPageQuery(organizerId, after, limit)`: builds the SQL for one
+    page. It starts from `PUBLIC_EVENT_SELECT` (the one public read path),
+    so every item has exactly the shape of `GET /v1/events/:id`. Exported so
+    a test can run `EXPLAIN` on the very same SQL.
+  - `listMine(organizerId, query)`: decode the cursor, run the page query,
+    hand the rows to the shared `buildPage` (the limit + 1 trick).
+  - `cancel(id, userId)`: one conditional `UPDATE` does the check and the
+    change together. If it matches no row, one `SELECT` finds out why and
+    picks the answer: 404, 403, 200 (already cancelled) or 409. A comment
+    marks where the "after commit" work of issues 018 (publish the live
+    update) and 019 (invalidate the list cache) will go: only on a real
+    change, not on the idempotent repeat.
+  - `eventNotFound` moved here from the routes, so GET and cancel return
+    the same 404.
+- `api/src/events/routes.ts`: `GET /v1/me/events` and
+  `POST /v1/events/:id/cancel`, both behind `requireAuth`. The user id
+  always comes from the token, never from the request.
+- No new migration: the index `(organizer_id, starts_at DESC, id)` from
+  0003 is exactly what this query needs (see "index direction" below).
+- `web/src/events.ts`: `listMyEvents(cursor)`, `cancelEvent(id)`, and
+  `replaceEvent(list, updated)`, which swaps the server's new copy of one
+  event into the list without reloading it.
+- `web/src/pages/MyEventsPage.tsx`: under the create form, "Your events":
+  title (links to the event page), "Cancelled" badge, date in the viewer's
+  timezone, location, "N of M seats booked", Load more. Each scheduled
+  event has a "Cancel event" button; it asks `window.confirm` first
+  (cancel is final), is disabled while the request runs, and on success
+  replaces the item with the server's copy (so the badge appears and the
+  button goes). On failure (e.g. `409 EVENT_STARTED`) the message shows
+  under that event. The button isn't hidden for events that look started:
+  the server's clock decides, not the browser's.
+- README: the two API rows and two curl lines. (Also fixed a broken
+  character in the `GET /v1/events` row: an en dash saved in the wrong
+  encoding.)
+- Tests: `api/src/events/mine.test.ts` (9), `api/src/events/cancel.test.ts`
+  (12), 4 more in `web/src/events.test.ts`. All against the real database.
+
+### Concepts, with examples
+
+- **Soft delete vs hard delete.** A hard delete is `DELETE FROM events
+  WHERE id = 7`: the row is gone, and so is any history (and every booking
+  pointing at it would break, or vanish with `ON DELETE CASCADE`). A soft
+  delete keeps the row and changes a status: `status = 'cancelled'`,
+  `cancelled_at = now()`. Here that matters: 30 people booked event 7; after
+  the organizer cancels, their bookings still exist and My bookings can say
+  "Event cancelled" (issue 015) instead of the booking silently
+  disappearing. The PRD's rule "cancel never touches bookings" is checked by
+  a test (seats_booked stays 3).
+- **Idempotent operations.** An operation is idempotent if doing it twice
+  leaves the same result as doing it once. "Set status to cancelled" is;
+  "add one seat" isn't. At the HTTP level that means a repeat gets the same
+  answer: cancel twice = `200` with the same event, same `version`. Why it
+  helps: the organizer's phone sends "cancel", the event is cancelled, but
+  the response is lost in a tunnel. The app retries. If the second try said
+  `409 ALREADY_CANCELLED`, the app would show an error for something that
+  worked. With idempotency, a client can retry any time it's unsure, and
+  the answer is always "it's cancelled". (Booking isn't naturally
+  idempotent, which is why issue 013 needs Idempotency-Key headers.)
+- **Conditional UPDATE = atomic check-and-set.** The naive way is two
+  steps: `SELECT status ...`, check in JavaScript, then `UPDATE`. That has a
+  race. Interleaving: request A reads "scheduled"; request B reads
+  "scheduled"; A updates (version 1 → 2); B updates (version 2 → 3). The
+  event was "cancelled twice" and version went up by two, so a live-update
+  client would see a fake change. Worse, in issue 011 an edit could read
+  "scheduled", a cancel commits, and the edit then overwrites a cancelled
+  event. Our version puts the check inside the write:
+  `UPDATE events SET status='cancelled', cancelled_at=now(), version=version+1, updated_at=now()
+  WHERE id=$1 AND organizer_id=$2 AND status='scheduled' AND starts_at > now() RETURNING id`.
+  Postgres locks the row while updating it. If B arrives while A holds the
+  lock, B waits; when A commits, Postgres re-checks B's WHERE against the
+  new row, sees 'cancelled', and B updates zero rows. The concurrency test
+  fires three cancels at once: all get 200, version is 2, not 4.
+- **Diagnosing a zero-row update.** "0 rows updated" only says "some
+  condition was false". To give a useful error we look the row up once:
+  no row → `404 EVENT_NOT_FOUND`; someone else's → `403 FORBIDDEN`;
+  already cancelled → `200` with it as it is (the idempotent case); start
+  time passed → `409 EVENT_STARTED`. The order is a security decision:
+  ownership before "already cancelled = success", so a stranger who tries
+  to cancel my already-cancelled event gets 403, never 200 (tested).
+  Edge case: if the row looks fine on lookup (mine, scheduled, upcoming)
+  the row changed between the two statements, e.g. an edit moved the start
+  time; the code tries once more rather than guessing.
+- **403 vs 404.** 404 hides existence; 403 admits it. For someone else's
+  *booking*, the PRD says 404: a 403 would confirm "booking 55 exists".
+  Events are public (anyone can open `/events/7`), so saying "this exists
+  but isn't yours" reveals nothing new. A clear 403 FORBIDDEN is more
+  honest and easier to debug.
+- **Keyset pagination in descending order, and index direction.** My
+  events is newest start first, ties by id ascending: `ORDER BY starts_at
+  DESC, id`. Page 2 must be "rows that come after the last one I saw".
+  With the public list (both ascending) that's a neat row comparison:
+  `(starts_at, id) > (x, y)`. A row comparison only works if every column
+  goes the same way, and here starts_at goes down while id goes up. So we
+  write it out: `starts_at < x OR (starts_at = x AND id > y)`. Example:
+  last row seen was (1 June, id 12). Next come other 1 June events with id
+  13, 14..., then 31 May events with any id. We add the redundant
+  `starts_at <= x`, which says the same thing but in a form the index can
+  use as a starting point. The index `(organizer_id, starts_at DESC, id)`
+  is stored in exactly this order (newest first, then id up), so Postgres
+  jumps to (my id, 1 June) and reads forward. `EXPLAIN` of the real page-2
+  query (in a test):
+  `Index Scan using events_organizer_starts_at_id_idx`,
+  `Index Cond: organizer_id = 1 AND starts_at <= '2030-01-01 10:00'`,
+  `Filter: starts_at < '2030-01-01 10:00' OR id > 5`, and no Sort step.
+  The Filter only throws away rows that tie on starts_at with the cursor,
+  so it costs nothing in practice. The alternative was ordering
+  `(starts_at DESC, id DESC)` so the row comparison `(starts_at, id) <
+  (x, y)` works, plus a new migration to flip the index's id direction.
+  We kept the PRD's literal order and the existing index instead: no
+  migration, no deviation. (Postgres can also read an index backwards, so
+  an all-ascending index serves an all-descending ORDER BY, but not a mixed
+  one: mixed directions need an index built in that mixed order, which is
+  why 0003 wrote `starts_at DESC`.)
+
+### Interview lines
+
+- "Cancel is a soft delete: a status and a timestamp, never a DELETE, so
+  attendees' bookings survive and can be labelled 'Event cancelled'."
+- "Cancel is one conditional UPDATE: the business rule is in the WHERE
+  clause, so check and write are atomic under the row lock. Three
+  concurrent cancels give three 200s and one version bump; there's a test."
+- "It's idempotent at the HTTP level: a retry after a lost response gets
+  200 with the same state, so clients can retry safely."
+- "When the UPDATE matches nothing, I look up why, in a deliberate order:
+  404, then 403, then the idempotent 200, then 409. Ownership comes before
+  success so a stranger never gets a 200."
+- "403 rather than 404 because events are public; 404 is for things whose
+  existence is private, like someone else's booking."
+- "My events uses keyset pagination with mixed sort directions, so the
+  cursor condition is written out instead of a row comparison, and I
+  checked with EXPLAIN that it walks the (organizer_id, starts_at DESC, id)
+  index without a sort."
+
+### Explain-back questions
+
+1. Why is cancel a status change and not a DELETE? *Soft delete: the
+   history and the bookings stay, attendees can see "Event cancelled".*
+2. What does cancelling twice return? *200 with the same event, same
+   version. Idempotent, so retries are safe.*
+3. Why not SELECT the status, check it, then UPDATE? *Two requests can
+   both read "scheduled" and both update: version bumps twice, and later
+   an edit could overwrite a cancelled event. The conditional UPDATE does
+   check and write in one atomic step.*
+4. Two cancels arrive at the same instant. What happens in Postgres? *The
+   first takes the row lock and updates; the second waits, then re-checks
+   its WHERE on the committed row, sees 'cancelled', updates 0 rows, and
+   the lookup returns 200 with the current state.*
+5. The UPDATE matched 0 rows. How do you know which status code to send?
+   *Look the row up: missing 404, not yours 403, already cancelled 200,
+   started 409 EVENT_STARTED.*
+6. Why check ownership before "already cancelled"? *Otherwise a stranger
+   would get 200 for "cancelling" someone else's event.*
+7. Why 403 here but 404 for someone else's booking? *Events are public, so
+   403 reveals nothing; a booking's existence is private.*
+8. How was "event already started" tested without waiting? *By writing a
+   past starts_at straight into the table; the check uses the database's
+   now().*
+9. Which columns change in the cancel UPDATE, and why together? *status,
+   cancelled_at, version, updated_at: in one statement so the CHECK
+   "cancelled iff cancelled_at" always holds and version marks the change.*
+10. Why is `(starts_at, id) < (x, y)` wrong for My events? *It means both
+    descending; our order is starts_at down but id up, so the condition is
+    `starts_at < x OR (starts_at = x AND id > y)`.*
+11. What is the extra `starts_at <= x` for? *It's implied already, but in
+    that form the index can start the scan at x instead of filtering
+    everything.*
+12. Why is the user id in the My events cursor scope? *Each user's list is
+    a different list; someone else's cursor is refused with INVALID_CURSOR.*
+13. Where will live updates and cache invalidation hook in? *Right after
+    the successful UPDATE in `cancel`, only on a real change, not on the
+    idempotent repeat.*

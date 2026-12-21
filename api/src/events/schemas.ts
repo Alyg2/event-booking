@@ -72,7 +72,15 @@ export const listEventsQuerySchema = z
 
 export type ListEventsQuery = z.infer<typeof listEventsQuerySchema>;
 
-// What a public-list cursor holds: the (starts_at, id) of the last event on
+// The query of GET /v1/me/events: just paging.
+export const listMyEventsQuerySchema = z.object({
+  limit: limitSchema,
+  cursor: z.string().optional(),
+});
+
+export type ListMyEventsQuery = z.infer<typeof listMyEventsQuerySchema>;
+
+// What a public-list (and My events) cursor holds: the (starts_at, id) of the last event on
 // the page. startsAt is Postgres's own text for the timestamp, in UTC with
 // all six microsecond digits ("2030-01-01T19:00:00.123456Z"), never a JS
 // Date, which only keeps milliseconds. Checked strictly (a real calendar

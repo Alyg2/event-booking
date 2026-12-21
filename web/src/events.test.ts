@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   appendPage,
+  cancelEvent,
   createEvent,
   formatEventTime,
   getEvent,
   listEvents,
+  listMyEvents,
   localInputToIso,
+  replaceEvent,
   type PublicEvent,
 } from "./events";
 
@@ -124,5 +127,57 @@ describe("appendPage", () => {
 
     expect(appendPage(shown, [event(2)])).not.toBe(shown);
     expect(shown).toHaveLength(1);
+  });
+});
+
+describe("My events API calls", () => {
+  function recordingFetch(body: unknown) {
+    const calls: { url: string; method: string | undefined }[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method });
+      return new Response(JSON.stringify(body), { status: 200 });
+    };
+    return { calls, fetchFn };
+  }
+
+  it("listMyEvents asks for /v1/me/events, with the cursor URL-encoded when there is one", async () => {
+    const { calls, fetchFn } = recordingFetch({ data: [], nextCursor: null });
+
+    const result = await listMyEvents(null, fetchFn);
+    await listMyEvents("a+b/c=", fetchFn);
+
+    expect(calls.map((call) => call.url)).toEqual(["/v1/me/events", "/v1/me/events?cursor=a%2Bb%2Fc%3D"]);
+    expect(result).toEqual({ ok: true, status: 200, data: { data: [], nextCursor: null } });
+  });
+
+  it("cancelEvent POSTs to /v1/events/:id/cancel", async () => {
+    const { calls, fetchFn } = recordingFetch({ id: 7, status: "cancelled" });
+
+    const result = await cancelEvent(7, fetchFn);
+
+    expect(calls).toEqual([{ url: "/v1/events/7/cancel", method: "POST" }]);
+    expect(result).toMatchObject({ ok: true, data: { id: 7, status: "cancelled" } });
+  });
+});
+
+describe("replaceEvent", () => {
+  const event = (id: number, status: PublicEvent["status"] = "scheduled") => ({ id, status }) as PublicEvent;
+
+  it("swaps in the updated event at the same position", () => {
+    const shown = [event(1), event(2), event(3)];
+
+    const next = replaceEvent(shown, event(2, "cancelled"));
+
+    expect(next.map((e) => [e.id, e.status])).toEqual([
+      [1, "scheduled"],
+      [2, "cancelled"],
+      [3, "scheduled"],
+    ]);
+    expect(next).not.toBe(shown);
+    expect(shown[1]?.status).toBe("scheduled");
+  });
+
+  it("leaves the list unchanged if the event isn't in it", () => {
+    expect(replaceEvent([event(1)], event(9)).map((e) => e.id)).toEqual([1]);
   });
 });

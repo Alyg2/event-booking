@@ -1,12 +1,9 @@
 import express from "express";
 import { requireAuth, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
-import { AppError } from "../errors.js";
 import { parse } from "../validation.js";
-import { createEventSchema, eventIdSchema, listEventsQuerySchema } from "./schemas.js";
-import type { EventsService } from "./service.js";
-
-const eventNotFound = () => new AppError(404, "EVENT_NOT_FOUND", "Event not found");
+import { createEventSchema, eventIdSchema, listEventsQuerySchema, listMyEventsQuerySchema } from "./schemas.js";
+import { eventNotFound, type EventsService } from "./service.js";
 
 export function eventsRouter({
   events,
@@ -40,6 +37,19 @@ export function eventsRouter({
     const event = await events.getOne(parse(eventIdSchema, req.params.id));
     if (!event) throw eventNotFound();
     res.json(event);
+  });
+
+  // The caller's own events, cancelled and past ones included, newest
+  // start first. 200 { data, nextCursor }; 400; 401.
+  router.get("/me/events", requireAuth(auth), async (req, res) => {
+    res.json(await events.listMine(userIdOf(req), parse(listMyEventsQuerySchema, req.query)));
+  });
+
+  // Owner only. An action on the event, so a POST to a sub-path rather
+  // than DELETE: the event isn't deleted, its status changes. Idempotent:
+  // a repeat is 200 with the same state. 401, 403, 404, 409 EVENT_STARTED.
+  router.post("/events/:id/cancel", requireAuth(auth), async (req, res) => {
+    res.json(await events.cancel(parse(eventIdSchema, req.params.id), userIdOf(req)));
   });
 
   return router;

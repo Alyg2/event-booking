@@ -178,3 +178,25 @@ Nothing only you can do. Decisions to confirm:
 To try it locally (with `npm run dev -w api` running):
 `curl -s 'localhost:3000/v1/events?limit=2'`, then repeat with
 `&cursor=<nextCursor>`.
+
+## 010 My events and cancel event
+
+Nothing to set up. Decisions to confirm (say if you want any changed):
+
+1. **My events order stays exactly the PRD's `(starts_at DESC, id)`**, id
+   ascending as tiebreaker. The keyset condition is written out
+   (`starts_at <= x AND (starts_at < x OR id > y)`) because a row comparison
+   needs one direction for all columns. That fits the existing 0003 index
+   `(organizer_id, starts_at DESC, id)`, so no new migration. The other
+   option was `(starts_at DESC, id DESC)` plus a migration flipping the
+   index; not needed.
+2. **Cancel's check order when nothing was updated**: 404 unknown, 403
+   `FORBIDDEN` not the owner, 200 already cancelled (no version bump), 409
+   `EVENT_STARTED`. A stranger gets 403 even on an already-cancelled event.
+   A cancelled event whose start time has since passed still returns 200.
+3. **The 403 code is `FORBIDDEN`** (first use; 011 and 016 should reuse it).
+
+To try it (with `npm run dev -w api` running and a token from login):
+`curl -s localhost:3000/v1/me/events -H "Authorization: Bearer <token>"` and
+`curl -s -X POST localhost:3000/v1/events/1/cancel -H "Authorization: Bearer <token>"`
+(run the second one twice: same answer). Or open /my-events in the browser.

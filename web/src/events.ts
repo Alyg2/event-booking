@@ -49,6 +49,25 @@ export function appendPage<T extends { id: number }>(shown: T[], next: T[]): T[]
   return [...shown, ...next.filter((item) => !seen.has(item.id))];
 }
 
+// GET /v1/me/events: the logged-in user's events (cancelled and past ones
+// too), newest start first. Same paging as listEvents.
+export function listMyEvents(cursor: string | null, fetchFn?: typeof fetch): Promise<ApiResult<ListPage<PublicEvent>>> {
+  const query = cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
+  return apiRequest<ListPage<PublicEvent>>(`/v1/me/events${query}`, { fetchFn });
+}
+
+// POST /v1/events/:id/cancel. Safe to repeat: a second cancel is 200 with
+// the same event.
+export function cancelEvent(id: number, fetchFn?: typeof fetch): Promise<ApiResult<PublicEvent>> {
+  return apiRequest<PublicEvent>(`/v1/events/${id}/cancel`, { method: "POST", fetchFn });
+}
+
+// Put the server's latest copy of one event into a list, in place (e.g.
+// after cancelling it), without reloading the whole list.
+export function replaceEvent<T extends { id: number }>(shown: T[], updated: T): T[] {
+  return shown.map((item) => (item.id === updated.id ? updated : item));
+}
+
 export function createEvent(input: CreateEventInput, fetchFn?: typeof fetch): Promise<ApiResult<PublicEvent>> {
   return apiRequest<PublicEvent>("/v1/events", { method: "POST", body: input, fetchFn });
 }

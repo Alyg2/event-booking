@@ -1,13 +1,23 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import type { User } from "../auth";
-import { createEvent, localInputToIso } from "../events";
+import {
+  appendPage,
+  cancelEvent,
+  createEvent,
+  formatEventTime,
+  listMyEvents,
+  localInputToIso,
+  replaceEvent,
+  type PublicEvent,
+} from "../events";
 import { Link } from "../Link";
 import { navigate } from "../router";
 
 type Props = { user: User | null; sessionChecked: boolean };
 
-// /my-events: for now, the create form. The list of your events, cancel
-// button and attendee list come in later issues.
+// /my-events: the create form, then your events (newest date first, with
+// cancelled and past ones) and a Cancel button on each. The attendee list
+// comes in a later issue.
 export function MyEventsPage({ user, sessionChecked }: Props) {
   if (!sessionChecked) return <p className="muted">Loading…</p>;
   if (!user) {
@@ -24,7 +34,120 @@ export function MyEventsPage({ user, sessionChecked }: Props) {
     <section>
       <h2>My events</h2>
       <CreateEventForm />
+      <MyEventsList />
     </section>
+  );
+}
+
+type ListState =
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "loaded"; events: PublicEvent[]; nextCursor: string | null; loadingMore: boolean; moreError?: string };
+
+function MyEventsList() {
+  const [state, setState] = useState<ListState>({ kind: "loading" });
+  // Ids being cancelled right now (button disabled), and the last error
+  // per event, shown next to it.
+  const [cancelling, setCancelling] = useState<ReadonlySet<number>>(new Set());
+  const [cancelErrors, setCancelErrors] = useState<Record<number, string>>({});
+
+  useEffect(() => {
+    let current = true;
+    void listMyEvents(null).then((result) => {
+      if (!current) return;
+      if (result.ok) {
+        setState({ kind: "loaded", events: result.data.data, nextCursor: result.data.nextCursor, loadingMore: false });
+      } else {
+        setState({ kind: "error", message: result.message });
+      }
+    });
+    return () => {
+      current = false;
+    };
+  }, []);
+
+  async function loadMore() {
+    if (state.kind !== "loaded" || state.nextCursor === null || state.loadingMore) return;
+    setState({ ...state, loadingMore: true, moreError: undefined });
+    const result = await listMyEvents(state.nextCursor);
+    setState((previous) => {
+      if (previous.kind !== "loaded") return previous;
+      if (!result.ok) return { ...previous, loadingMore: false, moreError: result.message };
+      return {
+        kind: "loaded",
+        events: appendPage(previous.events, result.data.data),
+        nextCursor: result.data.nextCursor,
+        loadingMore: false,
+      };
+    });
+  }
+
+  async function handleCancel(event: PublicEvent) {
+    // The confirm step: cancelling is final, there is no undo.
+    if (!window.confirm(`Cancel "${event.title}"? This can't be undone. Bookings stay, marked "Event cancelled".`)) {
+      return;
+    }
+    setCancelling((ids) => new Set(ids).add(event.id));
+    setCancelErrors((errors) => {
+      const next = { ...errors };
+      delete next[event.id];
+      return next;
+    });
+    const result = await cancelEvent(event.id);
+    setCancelling((ids) => {
+      const next = new Set(ids);
+      next.delete(event.id);
+      return next;
+    });
+    if (result.ok) {
+      // The server's copy (status, version, cancelledAt) replaces ours.
+      setState((previous) =>
+        previous.kind === "loaded" ? { ...previous, events: replaceEvent(previous.events, result.data) } : previous,
+      );
+    } else {
+      // e.g. 409 EVENT_STARTED: "The event has already started".
+      setCancelErrors((errors) => ({ ...errors, [event.id]: result.message }));
+    }
+  }
+
+  return (
+    <>
+      <h3>Your events</h3>
+      {state.kind === "loading" && <p className="muted">Loading…</p>}
+      {state.kind === "error" && <p role="alert">Could not load your events: {state.message}</p>}
+      {state.kind === "loaded" && (
+        <>
+          {state.events.length === 0 && <p className="muted">You haven't created any events yet.</p>}
+          <ul className="event-list">
+            {state.events.map((event) => (
+              <li key={event.id}>
+                <Link to={`/events/${event.id}`}>{event.title}</Link>{" "}
+                {event.status === "cancelled" && <span className="badge badge-cancelled">Cancelled</span>}
+                <div className="muted">
+                  <time dateTime={event.startsAt}>{formatEventTime(event.startsAt)}</time> · {event.location} ·{" "}
+                  {event.totalSeats - event.seatsLeft} of {event.totalSeats} seats booked
+                </div>
+                {/* Hidden for cancelled events. Started events still show it:
+                    the server is the judge (409 EVENT_STARTED), not this
+                    browser's clock. */}
+                {event.status === "scheduled" && (
+                  <button type="button" onClick={() => void handleCancel(event)} disabled={cancelling.has(event.id)}>
+                    {cancelling.has(event.id) ? "Cancelling…" : "Cancel event"}
+                  </button>
+                )}
+                {cancelErrors[event.id] && <p role="alert">Could not cancel: {cancelErrors[event.id]}</p>}
+              </li>
+            ))}
+          </ul>
+          {state.moreError && <p role="alert">Could not load more: {state.moreError}</p>}
+          {state.nextCursor !== null && (
+            <button type="button" onClick={() => void loadMore()} disabled={state.loadingMore}>
+              {state.loadingMore ? "Loading…" : "Load more"}
+            </button>
+          )}
+        </>
+      )}
+    </>
   );
 }
 
