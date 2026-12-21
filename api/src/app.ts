@@ -11,6 +11,7 @@ import { AppError, errorHandler } from "./errors.js";
 import { eventsRouter } from "./events/routes.js";
 import { createEventsService } from "./events/service.js";
 import { healthRouter } from "./health.js";
+import { createListCache } from "./list-cache.js";
 import type { LiveUpdates } from "./live.js";
 import type { Logger } from "./logger.js";
 
@@ -57,7 +58,12 @@ export function createApp({
 
   const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
   // Both services announce committed changes through live.publish.
-  const events = createEventsService({ db, publish: live.publish });
+  // The public event list is cached in Redis (cache-aside, 30 s TTL). It
+  // shares the app's Redis client, so during an outage it fails fast and
+  // falls back to Postgres. Only the events service invalidates it: create,
+  // edit and cancel change the list; bookings deliberately don't.
+  const listCache = createListCache({ redis, logger, now });
+  const events = createEventsService({ db, publish: live.publish, listCache });
   const bookings = createBookingsService({ db, publish: live.publish });
 
   const v1 = express.Router();

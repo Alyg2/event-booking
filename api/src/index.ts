@@ -33,8 +33,8 @@ db.on("error", (err) => logger.error("postgres pool error", { err }));
 const redis = new Redis(config.REDIS_URL, {
   // While disconnected, ioredis normally queues commands and sends them once
   // it reconnects, so a request would wait for as long as Redis is down.
-  // Reject them at once instead: the rate limiter (and later the cache) then
-  // fail open straight away.
+  // Reject them at once instead: the rate limiter and the event list cache
+  // then fail open straight away (the list is served from Postgres).
   enableOfflineQueue: false,
   // Connected but no answer (a hung server, a dropped network path): give up
   // after 1 s rather than hang the request.

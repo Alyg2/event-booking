@@ -52,6 +52,8 @@ export function eventsRouter({
 
   // Public: the event list, upcoming by default, one page at a time.
   // 200 { data, nextCursor }; 400 VALIDATION_FAILED or INVALID_CURSOR.
+  // Served from the Redis list cache when possible (issue 019): seatsLeft
+  // here may be up to 30 s old; the event page is live.
   router.get("/events", async (req, res) => {
     res.json(await events.listPublic(parse(listEventsQuerySchema, req.query)));
   });

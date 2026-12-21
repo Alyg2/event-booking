@@ -1,11 +1,14 @@
 import type pg from "pg";
 import { AppError } from "../errors.js";
+import type { ListCache } from "../list-cache.js";
 import type { LiveUpdate } from "../live.js";
 import { isCheckViolation } from "../pg-errors.js";
 import { buildPage, decodeCursor, type Page } from "../pagination.js";
 import {
   attendeeCursorKeySchema,
+  canonicalListQuery,
   cursorKeySchema,
+  listCacheFilter,
   type AttendeeCursorKey,
   type CreateEventInput,
   type ListAttendeesQuery,
@@ -278,14 +281,62 @@ export function liveUpdateOf(event: PublicEvent): LiveUpdate {
 export function createEventsService({
   db,
   publish,
+  listCache,
 }: {
   db: pg.Pool;
   // Announce a committed change (live.ts). Never throws.
   publish: (update: LiveUpdate) => Promise<void>;
+  // The public list cache (list-cache.ts). Its invalidate never throws.
+  listCache: ListCache;
 }): EventsService {
   async function getOne(id: number): Promise<PublicEvent | null> {
     const { rows } = await db.query<PublicEventRow>(`${PUBLIC_EVENT_SELECT} WHERE e.id = $1`, [id]);
     return rows[0] ? toPublicEvent(rows[0]) : null;
+  }
+
+  // One page of the public list straight from Postgres: the cache's loader.
+  async function loadPublicPage(query: ListEventsQuery): Promise<Page<PublicEvent>> {
+    const scope = publicListScope(query);
+    const after = query.cursor === undefined ? null : decodeCursor(query.cursor, scope, cursorKeySchema);
+
+    // Each condition is fixed SQL text with a $n placeholder; only the
+    // values vary, and they travel separately as parameters.
+    const values: unknown[] = [];
+    const param = (value: unknown) => {
+      values.push(value);
+      return `$${values.length}`;
+    };
+    const conditions: string[] = [];
+    if (query.from === undefined && query.to === undefined) {
+      // "Upcoming", judged by the database's clock.
+      conditions.push("e.starts_at > now()");
+    } else {
+      if (query.from !== undefined) conditions.push(`e.starts_at >= ${param(query.from)}::timestamptz`);
+      if (query.to !== undefined) conditions.push(`e.starts_at < ${param(query.to)}::timestamptz`);
+    }
+    // Keyset: "everything after the last row of the previous page". The
+    // row-value comparison (a, b) > (x, y) means a > x, or a = x and b > y:
+    // exactly the ORDER BY, so the (starts_at, id) index can jump straight
+    // to the spot, however deep the page.
+    if (after) {
+      conditions.push(`(e.starts_at, e.id) > (${param(after.startsAt)}::timestamptz, ${param(after.id)})`);
+    }
+
+    // Fetch one extra row to learn whether there's another page.
+    const { rows } = await db.query<PublicEventRow>(
+      `${PUBLIC_EVENT_SELECT}
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY e.starts_at, e.id
+       LIMIT ${param(query.limit + 1)}`,
+      values,
+    );
+    return buildPage({
+      rows,
+      limit: query.limit,
+      scope,
+      toItem: toPublicEvent,
+      keyOf: (row): CursorKey => ({ startsAt: row.starts_at_key, id: row.id }),
+    });
   }
 
   return {
@@ -303,54 +354,23 @@ export function createEventsService({
       if (id === undefined) throw new Error("insert returned no row");
       // Read it back through the one public read path, so the response is
       // exactly what GET /v1/events/:id returns (organizer name included).
+      // AFTER COMMIT (the INSERT is its own transaction): a new event is
+      // a real change to the public list, so make every cached page miss.
+      // Awaited, so the organizer's next list request already sees it.
+      await listCache.invalidate();
       const event = await getOne(id);
       if (!event) throw new Error(`event ${id} vanished right after insert`);
       return event;
     },
     getOne,
 
-    async listPublic(query) {
-      const scope = publicListScope(query);
-      const after = query.cursor === undefined ? null : decodeCursor(query.cursor, scope, cursorKeySchema);
-
-      // Each condition is fixed SQL text with a $n placeholder; only the
-      // values vary, and they travel separately as parameters.
-      const values: unknown[] = [];
-      const param = (value: unknown) => {
-        values.push(value);
-        return `$${values.length}`;
-      };
-      const conditions: string[] = [];
-      if (query.from === undefined && query.to === undefined) {
-        // "Upcoming", judged by the database's clock.
-        conditions.push("e.starts_at > now()");
-      } else {
-        if (query.from !== undefined) conditions.push(`e.starts_at >= ${param(query.from)}::timestamptz`);
-        if (query.to !== undefined) conditions.push(`e.starts_at < ${param(query.to)}::timestamptz`);
-      }
-      // Keyset: "everything after the last row of the previous page". The
-      // row-value comparison (a, b) > (x, y) means a > x, or a = x and b > y:
-      // exactly the ORDER BY, so the (starts_at, id) index can jump straight
-      // to the spot, however deep the page.
-      if (after) {
-        conditions.push(`(e.starts_at, e.id) > (${param(after.startsAt)}::timestamptz, ${param(after.id)})`);
-      }
-
-      // Fetch one extra row to learn whether there's another page.
-      const { rows } = await db.query<PublicEventRow>(
-        `${PUBLIC_EVENT_SELECT}
-         WHERE ${conditions.join(" AND ")}
-         ORDER BY e.starts_at, e.id
-         LIMIT ${param(query.limit + 1)}`,
-        values,
-      );
-      return buildPage({
-        rows,
-        limit: query.limit,
-        scope,
-        toItem: toPublicEvent,
-        keyOf: (row): CursorKey => ({ startsAt: row.starts_at_key, id: row.id }),
-      });
+    async listPublic(parsed) {
+      // One spelling of from / to (UTC), so equivalent queries share a cache
+      // key and a cursor scope. Cache-aside (issue 019): Redis first, this
+      // query only on a miss. The page holds public data only, the same for
+      // every reader, so one cached copy can serve everyone.
+      const query = canonicalListQuery(parsed);
+      return listCache.getOrLoad(listCacheFilter(query), query.cursor, () => loadPublicPage(query));
     },
 
     async listMine(organizerId, query) {
@@ -388,8 +408,10 @@ export function createEventsService({
         if (updated.rowCount === 1) {
           // AFTER COMMIT, only on a real change (not on the idempotent
           // repeat below). The UPDATE above is its own transaction, so by
-          // this line it is committed. Publish the live update (issue 018);
-          // invalidate the public list cache here too (issue 019).
+          // this line it is committed. Invalidate the public list cache
+          // (issue 019), awaited so the organizer's next list request sees
+          // the change, then publish the live update (issue 018).
+          await listCache.invalidate();
           const event = await getOne(id);
           if (!event) throw new Error(`event ${id} vanished right after cancel`);
           // Not awaited: the answer to the organizer doesn't wait for Redis,
@@ -451,8 +473,9 @@ export function createEventsService({
         }
         if (rowCount === 1) {
           // AFTER COMMIT, as in cancel: the UPDATE is its own transaction,
-          // so by this line it is committed. Publish the live update (issue
-          // 018); invalidate the public list cache here too (issue 019).
+          // so by this line it is committed. Invalidate the public list
+          // cache (issue 019), then publish the live update (issue 018).
+          await listCache.invalidate();
           const event = await getOne(id);
           if (!event) throw new Error(`event ${id} vanished right after edit`);
           void publish(liveUpdateOf(event));

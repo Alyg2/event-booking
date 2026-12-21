@@ -85,7 +85,8 @@ const instant = z.iso.datetime({
 // left open. So ?to=... alone includes past events too. Inclusive start +
 // exclusive end means back-to-back ranges (January, then February) never
 // show an event twice or miss one at exactly midnight.
-// from / to stay the client's strings: Postgres parses the offset itself.
+// from / to stay the client's strings here; the service turns them into one
+// canonical UTC spelling (canonicalListQuery below) before using them.
 export const listEventsQuerySchema = z
   .object({
     limit: limitSchema,
@@ -99,6 +100,42 @@ export const listEventsQuerySchema = z
   );
 
 export type ListEventsQuery = z.infer<typeof listEventsQuerySchema>;
+
+// One spelling per instant, so equivalent queries share a cache key (issue
+// 019) and a cursor scope: "2030-01-01T01:00:00+01:00" and
+// "2030-01-01T00:00:00Z" both become "2030-01-01T00:00:00.000Z".
+// toISOString alone would drop digits past the millisecond (a JS Date only
+// keeps milliseconds), and ?from=...00.000001Z must not become ...00.000Z:
+// that would change which events match. So the date is converted without
+// them and they are put back (offsets are whole minutes, so they never
+// touch the fraction). Only called on values the schema already accepted.
+export function canonicalInstant(value: string): string {
+  const match = /^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/i.exec(value);
+  if (!match) throw new Error("not an ISO 8601 instant with a timezone");
+  const [, dateTime, fraction = "", zone] = match;
+  const millis = fraction.slice(0, 3).padEnd(3, "0");
+  const beyondMillis = fraction.slice(3).replace(/0+$/, "");
+  const utc = new Date(`${dateTime}.${millis}${zone}`).toISOString();
+  return beyondMillis ? utc.replace(/Z$/, `${beyondMillis}Z`) : utc;
+}
+
+// The parsed list query with from / to in their one canonical spelling.
+// Applied before anything else uses the query (cursor scope, SQL, cache key).
+export function canonicalListQuery(query: ListEventsQuery): ListEventsQuery {
+  const canonical: ListEventsQuery = { limit: query.limit };
+  if (query.cursor !== undefined) canonical.cursor = query.cursor;
+  if (query.from !== undefined) canonical.from = canonicalInstant(query.from);
+  if (query.to !== undefined) canonical.to = canonicalInstant(query.to);
+  return canonical;
+}
+
+// The filter part of a list cache key: built from the PARSED, canonical
+// query (defaults applied), never the raw query string, with the fields in
+// a fixed order. So ?limit=20 and no limit, or from=01:00+01:00 and
+// from=00:00Z, share one key. The cursor is a separate part of the key.
+export function listCacheFilter(query: ListEventsQuery): string {
+  return JSON.stringify({ limit: query.limit, from: query.from ?? null, to: query.to ?? null });
+}
 
 // The query of GET /v1/me/events: just paging.
 export const listMyEventsQuerySchema = z.object({

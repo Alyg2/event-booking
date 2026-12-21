@@ -2986,3 +2986,208 @@ also carries `title`, `location` and `startsAt`:
     find out? *The edit publishes a message with the new location and a
     higher version; the page applies it. The description is not sent; it
     comes with the next fetch.*
+
+## 019 Event list cache
+
+### What was built
+
+- `api/src/list-cache.ts` (new, the "list cache" deep module, PRD #7). One
+  factory, `createListCache({ redis, logger, ttlSeconds = 30, now })`, with
+  two functions:
+  - `getOrLoad(filter, cursor, loader)`: reads `events:list:ver` (missing
+    counts as 0) **first**, then `GET events:list:v{ver}:{filter}:{cursor or
+    "-"}`. A hit is parsed and returned. A miss runs `loader()` (the Postgres
+    query), stores its result with `SET key json EX 30` under the `ver` it
+    read at the start, and returns it. If the loader throws (e.g.
+    `INVALID_CURSOR`), nothing is stored. A value that isn't valid JSON is
+    treated as a miss.
+  - `invalidate()`: `INCR events:list:ver`. That is the whole invalidation.
+  - Any Redis error, on read, write or invalidate, is caught: the request
+    goes on with Postgres, and a warning `list cache bypassed: redis
+    unavailable` is logged at most once a minute (same throttle as the rate
+    limiter). The cache can never fail a request.
+- `api/src/events/schemas.ts`: three small functions.
+  - `canonicalInstant(value)`: one spelling per instant.
+    `2030-01-01T01:00:00+01:00` and `2030-01-01T00:00:00Z` both become
+    `2030-01-01T00:00:00.000Z`. It uses `toISOString`, but a JS Date only
+    keeps milliseconds, so digits past the millisecond are cut off first and
+    put back after (`...00.123456-05:00` → `...05:00:00.123456Z`); otherwise
+    `from=...00.000001Z` would quietly mean `...00.000Z` and match a
+    different set of events.
+  - `canonicalListQuery(query)`: the parsed query with from / to canonical.
+  - `listCacheFilter(query)`: `{"limit":20,"from":null,"to":null}`, always
+    in that key order, built from the **zod-parsed** query (so the default
+    limit of 20 is already filled in), never from the raw query string.
+- `api/src/events/service.ts`:
+  - `listPublic` now canonicalises the query, then calls
+    `listCache.getOrLoad(listCacheFilter(query), query.cursor, () =>
+    loadPublicPage(query))`. `loadPublicPage` is the old body, unchanged.
+    The cursor scope is built from the canonical query too, so a cursor made
+    with `+01:00` works with the `Z` spelling. Without that, two readers who
+    share one cache key but spelled `from` differently would get a
+    `nextCursor` whose scope only matched one of them.
+  - `create`, and `edit` / `cancel` when the UPDATE really changed a row,
+    `await listCache.invalidate()` right after the write commits. A refused
+    edit (409) or a repeated cancel (idempotent, no change) doesn't.
+  - Bookings and booking cancels don't invalidate (they're in the bookings
+    service, which never sees the cache).
+- `api/src/app.ts`: builds the cache with the app's Redis client, logger and
+  clock, and passes it to the events service.
+- `api/src/index.ts`: no new code; the main Redis client already has
+  `enableOfflineQueue: false` and `commandTimeout: 1000`, so during an outage
+  cache commands fail at once (or after 1 s at worst) instead of hanging the
+  list. Comment updated.
+- `api/src/events/routes.ts`: comment on `GET /v1/events` about staleness.
+- Tests:
+  - `api/src/list-cache.test.ts` (9, unit, real Redis): hit after miss with
+    the loader called once (a spy); filters and cursors kept apart; key shape
+    and TTL; invalidate makes every filter miss; **the race** (invalidate
+    called inside the loader: the result lands under v0, the next reader
+    reads v1 and misses); bad JSON is a miss; Redis down = loader every time
+    and one warning a minute; only the SET failing still returns the page; a
+    throwing loader is not cached.
+  - `api/src/events/schemas.test.ts` (+5): canonical instants and filters
+    (`?limit=20` = no limit, `+01:00` = `Z`, different filters differ,
+    cursor not part of the filter).
+  - `api/src/events/list-cache.test.ts` (14, end to end): an event inserted
+    straight in SQL (bypassing invalidation) doesn't show on the second
+    request, which proves it came from Redis; equivalent query strings share
+    an entry; key and TTL checked with `TTL`; later pages cached and cursors
+    work across spellings; `INVALID_CURSOR` not cached; anonymous and
+    logged-in readers get the same body and the cached value has no email
+    or token; create, edit and cancel each make the next request miss; one
+    bump covers every filter; refused edit / repeat cancel don't bump; a
+    booking doesn't invalidate (list still says 10 seats left, the event page
+    says 9); with Redis unavailable the list comes from Postgres with the
+    warning, and creating an event still works.
+- README: a short "Event list cache" section.
+
+### Concepts, with examples
+
+- **Cache-aside vs read-through vs write-through.** Cache-aside (what we
+  do): the app checks Redis, and on a miss reads Postgres and fills Redis
+  itself. Redis knows nothing about Postgres. Read-through: the cache
+  library loads from the database for you on a miss (same idea, the loading
+  code lives in the cache layer). Write-through: every write goes to the
+  cache and the database together, so the cache is always warm. We'd need
+  to know every page a new event affects to write-through; cache-aside plus
+  "throw everything away on a change" is far simpler.
+- **TTL as a backstop.** Every page lives 30 s at most (`SET ... EX 30`).
+  If an invalidate is lost (Redis blipped during the `INCR`), the worst case
+  is 30 s of stale list, then the key disappears by itself. The TTL also
+  cleans up old-version keys: nobody deletes `v3:*` after a bump to `v4`.
+- **Invalidation by namespace version.** One event change can affect many
+  pages: every filter (`upcoming`, `from=March`, `limit=5`) and every page of
+  each. Finding them means `KEYS events:list:*` (scans the whole keyspace and
+  blocks Redis while it does, banned in production) or `SCAN` (doesn't block,
+  but many round trips, and keys written during the scan can be missed), then
+  `DEL`. Instead every key contains the version: `events:list:v4:...`.
+  `INCR events:list:ver` makes it 5; every reader now builds `v5` keys, which
+  don't exist, so all of them miss. One O(1) command, nothing to find.
+- **Read the version first: the race, step by step.** Version is 4, the
+  cache is empty.
+  1. Reader R reads `ver = 4`, misses, starts the Postgres query.
+  2. Organizer O's edit commits, then O runs `INCR` → `ver = 5`.
+  3. R's query had started before the commit, so it returns the OLD title.
+     R writes it under `v4`.
+  4. The next reader reads `ver = 5`, misses `v5`, queries, sees the NEW
+     title. Nobody reads `v4` any more; it expires in 30 s.
+  If R read the version *after* the query instead, step 3 would read `5`
+  and file the old title under `v5`, the live namespace: stale for 30 s.
+  The rule: the version you write under must be from before your read of
+  the data. (The unit test does exactly this by calling `invalidate()`
+  inside the loader.) And the bump comes *after* commit: if it came before,
+  a reader could read the new version, query before the commit lands, and
+  store old data in the new namespace.
+- **Cache stampede (dogpile).** When a popular key expires, every request
+  that arrives in that moment misses together and all of them query
+  Postgres. Not handled here: at our traffic it's a handful of cheap
+  indexed queries. Fixes if it mattered: a short Redis lock (`SET lock NX EX
+  5`) so one request loads while the others wait or serve the old value;
+  "stale-while-revalidate" (keep serving the old page while one request
+  refreshes it); or random jitter on the TTL so keys don't all expire at
+  once.
+- **Staleness budget.** We decided, on purpose, how stale each thing may be.
+  Event details (title, time, cancelled): fresh on the next request (the
+  bump). `seatsLeft` in the list: up to 30 s stale, because bookings don't
+  invalidate (on a busy event every booking would wipe the whole cache,
+  making it useless). That's safe because the list is only a preview: the
+  event page is live over SSE, and the booking transaction is what enforces
+  the seat limit, never the list. Also: "upcoming" is decided by Postgres's
+  `now()` at query time, so a cached page may still show an event for up to
+  30 s after it starts. Fine for a list.
+- **Fail-open caching.** The cache is an optimisation, never a dependency.
+  On any Redis error we log (throttled to once a minute so an outage doesn't
+  flood the logs) and query Postgres. The production client rejects
+  commands at once while disconnected (`enableOfflineQueue: false`) and
+  gives up after 1 s (`commandTimeout`), so a dead Redis costs at most a
+  second, usually nothing.
+- **Never cache per-user data in a shared key.** The key has no user in it,
+  so whatever is stored is served to everyone. The public list has no
+  per-user fields (no "you booked this", no emails). If it ever did, it would
+  need the user in the key, or (better) the per-user part fetched separately.
+  A test checks anonymous and logged-in readers get the identical body.
+- **Canonical keys.** Two requests that mean the same thing must build the
+  same key, or the cache is split and the hit rate drops: so the key comes
+  from the parsed query (defaults applied, instants in UTC, fixed field
+  order), not the raw URL.
+- **Honest framing.** Postgres answers this indexed query in about a
+  millisecond at our size. The cache is here to show the pattern and its
+  trade-offs (invalidation, staleness, failure). In a real system I'd
+  load-test first and only add it if the database were the bottleneck.
+
+### Interview lines
+
+- "The event list is cache-aside in Redis with a 30-second TTL. Keys carry a
+  version number; invalidating every page and filter is a single INCR after
+  commit, no KEYS or SCAN."
+- "Readers read the version before querying Postgres. If a write lands while
+  they're querying, their stale result goes into a namespace nobody reads
+  any more. I have a test that triggers exactly that interleaving."
+- "Bookings don't invalidate the list on purpose: seatsLeft can be 30 s old
+  in the list, the event page is live over SSE, and the transaction enforces
+  the limit. Otherwise a busy event would flush the cache on every booking."
+- "The TTL is the backstop: if an invalidate is lost, the worst case is 30
+  seconds of staleness."
+- "The cache fails open. If Redis is down, the list comes from Postgres and
+  we log a throttled warning; there's a test with an unreachable Redis."
+- "Honestly, Postgres is fast enough here. I'd load-test before relying on a
+  cache; this one demonstrates the pattern. I didn't handle stampedes; with
+  real traffic I'd add a lock or stale-while-revalidate."
+
+### Explain-back questions
+
+1. What is cache-aside? *The app checks the cache; on a miss it reads the
+   database and stores the result itself.*
+2. What does a key look like? *`events:list:v3:{"limit":20,"from":null,"to":null}:-`
+   (version, filter, cursor or `-` for page 1).*
+3. How do we invalidate every cached page? *`INCR events:list:ver`; new
+   keys use the new number, old ones expire.*
+4. Why not `KEYS events:list:*` then `DEL`? *`KEYS` blocks Redis while it
+   scans everything; `SCAN` is many round trips and can miss keys. INCR is
+   one O(1) command.*
+5. Why read the version before the query, not after? *So a result computed
+   during an invalidation is filed under the old version, which nobody
+   reads.*
+6. Why bump after commit, not before? *Before commit, a reader could read
+   the new version and still query the old data, caching it under the new
+   version.*
+7. Why don't bookings invalidate? *The list would be flushed on every
+   booking; `seatsLeft` there may be 30 s stale, the event page is live and
+   the transaction enforces the limit.*
+8. What if the `INCR` fails? *We log and carry on; pages can be stale until
+   their 30 s TTL ends.*
+9. What if Redis is down completely? *Every list request goes to Postgres
+   and we log a warning at most once a minute.*
+10. Why build the key from the parsed query? *So `?limit=20` and no limit,
+    or `+01:00` and `Z`, share one key.*
+11. Why keep the microsecond digits when normalising? *`toISOString` keeps
+    only milliseconds; cutting them would change which events `from`
+    includes.*
+12. What is a cache stampede and do we handle it? *Many requests missing
+    the same key at once and all hitting the database. Not handled; fixes:
+    a lock, stale-while-revalidate, TTL jitter.*
+13. Can one user see another user's data from the cache? *No: the list is
+    public data only and the same for everyone; a test checks it.*
+14. Is an `INVALID_CURSOR` answer cached? *No, only successful pages; the
+    loader threw, so nothing was stored.*

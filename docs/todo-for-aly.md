@@ -379,3 +379,22 @@ SUBSCRIBE; Upstash's free plan allows plenty). Decisions to confirm:
    (proves the 25 s `: ping` keeps Render's proxy from closing the stream).
    Or: `curl -N https://<your-app>.onrender.com/v1/events/1/stream` and see
    `: ping` every 25 s.
+
+## 019 Event list cache
+
+Nothing you have to do (it uses the Redis you already have). Decisions to
+confirm:
+
+1. **Cursor scope now uses the canonical from / to.** A list cursor made with
+   `from=2030-01-01T01:00:00+01:00` is accepted with `from=2030-01-01T00:00:00Z`
+   (same instant) and vice versa. Needed so a cached page's `nextCursor` works
+   for every reader that shares the key.
+2. **Invalidate is awaited** before create / edit / cancel respond, so the
+   organizer's very next list request shows their change. During a Redis
+   outage that adds at most the 1 s command timeout (usually nothing, as the
+   offline queue is off and commands fail at once).
+3. **No stampede protection and no key cap.** On a miss every concurrent
+   reader queries Postgres; anyone can create extra cache entries with
+   different (valid) filters or cursors, each living 30 s. Fine at portfolio
+   scale; on Upstash's free tier watch memory if the list is ever hammered.
+

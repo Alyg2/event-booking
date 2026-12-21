@@ -384,6 +384,25 @@ another terminal or in the browser:
 curl -N localhost:3000/v1/events/1/stream
 ```
 
+### Event list cache
+
+`GET /v1/events` pages are cached in Redis for 30 seconds (cache-aside,
+`api/src/list-cache.ts`). Honest framing: Postgres is fast enough at this
+scale; the cache is here to show the pattern.
+
+- Keys: `events:list:v{ver}:{filter}:{cursor}`, e.g.
+  `events:list:v3:{"limit":20,"from":null,"to":null}:-`. The filter is built
+  from the parsed query, so `?limit=20` and no limit, or `from=...+01:00` and
+  the same instant in `Z`, share one key.
+- Creating, editing or cancelling an event bumps `events:list:ver` (one
+  `INCR`), so the next request misses and shows the change.
+- Bookings don't invalidate it: `seatsLeft` in the list can be up to 30 s
+  old. The event page is live (SSE), and the booking transaction is what
+  enforces the seat limit.
+- If Redis is down the list comes straight from Postgres and the API logs
+  `list cache bypassed: redis unavailable` at most once a minute.
+- Look at it: `docker compose exec redis redis-cli keys 'events:list:*'`.
+
 ### Rate limits
 
 Fixed windows counted in Redis (`api/src/rate-limit.ts`), so every API

@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  canonicalInstant,
+  canonicalListQuery,
   createEventSchema,
   cursorKeySchema,
   editEventSchema,
   eventIdSchema,
+  listCacheFilter,
   listEventsQuerySchema,
 } from "./schemas.js";
 
@@ -207,5 +210,50 @@ describe("editEventSchema", () => {
     for (const body of [{ seatsBooked: 0 }, { status: "cancelled" }, { organizerId: 7 }, { title: "x", version: 9 }]) {
       expect(edit.safeParse(body).success, JSON.stringify(body)).toBe(false);
     }
+  });
+});
+
+describe("canonicalInstant", () => {
+  it("turns any offset into UTC with milliseconds, keeping extra digits", () => {
+    expect(canonicalInstant("2030-01-01T01:00:00+01:00")).toBe("2030-01-01T00:00:00.000Z");
+    expect(canonicalInstant("2030-01-01T00:00:00Z")).toBe("2030-01-01T00:00:00.000Z");
+    expect(canonicalInstant("2030-01-01T00:00:00.5Z")).toBe("2030-01-01T00:00:00.500Z");
+    expect(canonicalInstant("2030-01-01T00:00:00.123456-05:00")).toBe("2030-01-01T05:00:00.123456Z");
+    // Trailing zeros past the millisecond say nothing new.
+    expect(canonicalInstant("2030-01-01T00:00:00.123000Z")).toBe("2030-01-01T00:00:00.123Z");
+  });
+});
+
+describe("canonicalListQuery and listCacheFilter", () => {
+  const filterOf = (raw: Record<string, string>) =>
+    listCacheFilter(canonicalListQuery(listEventsQuerySchema.parse(raw)));
+
+  it("maps equivalent query strings to the same filter", () => {
+    expect(filterOf({})).toBe(filterOf({ limit: "20" }));
+    expect(filterOf({ from: "2030-01-01T01:00:00+01:00" })).toBe(filterOf({ from: "2030-01-01T00:00:00Z" }));
+    expect(filterOf({ to: "2030-01-01T00:00:00.000Z", from: "2029-01-01T00:00:00Z" })).toBe(
+      filterOf({ from: "2029-01-01T00:00:00+00:00", to: "2030-01-01T00:00:00Z" }),
+    );
+  });
+
+  it("keeps different filters apart and leaves the cursor out (it is a separate key part)", () => {
+    expect(filterOf({})).not.toBe(filterOf({ limit: "5" }));
+    expect(filterOf({ from: "2030-01-01T00:00:00Z" })).not.toBe(filterOf({ to: "2030-01-01T00:00:00Z" }));
+    expect(filterOf({ from: "2030-01-01T00:00:00Z" })).not.toBe(filterOf({ from: "2030-01-01T00:00:00.000001Z" }));
+    expect(filterOf({ cursor: "abc" })).toBe(filterOf({}));
+  });
+
+  it("looks like a readable, stable string", () => {
+    expect(filterOf({ from: "2030-01-01T01:00:00+01:00", limit: "5" })).toBe(
+      '{"limit":5,"from":"2030-01-01T00:00:00.000Z","to":null}',
+    );
+  });
+
+  it("canonicalListQuery normalises from / to and keeps limit and cursor", () => {
+    expect(canonicalListQuery({ limit: 5, cursor: "c", from: "2030-01-01T01:00:00+01:00" })).toEqual({
+      limit: 5,
+      cursor: "c",
+      from: "2030-01-01T00:00:00.000Z",
+    });
   });
 });
