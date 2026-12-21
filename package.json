@@ -2,7 +2,8 @@
   "name": "event-booking",
   "private": true,
   "workspaces": [
-    "api"
+    "api",
+    "web"
   ],
   "scripts": {
     "test": "npm run test --workspaces",
