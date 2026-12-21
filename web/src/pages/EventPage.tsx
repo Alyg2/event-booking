@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { User } from "../auth";
 import { bookingAction, cancelBooking, createBooker, getMyBooking, type Booking } from "../bookings";
-import { formatEventTime, getEvent, type PublicEvent } from "../events";
+import { formatEventTime, type PublicEvent } from "../events";
+import { watchEvent } from "../live";
 import { Link } from "../Link";
 import { NotFoundPage } from "./NotFoundPage";
 
@@ -21,7 +22,8 @@ type BookingState =
   | { kind: "failed"; message: string };
 
 // /events/:id: one event, readable by anyone. Logged-in users can book it,
-// and cancel their booking.
+// and cancel their booking. The seat count and status update live (SSE,
+// see live.ts) as other people book and cancel, or the organizer cancels.
 export function EventPage({ id, user }: { id: string; user: User | null }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [bookingState, setBookingState] = useState<BookingState>({ kind: "idle" });
@@ -32,28 +34,46 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
   // One booker per page: it remembers the Idempotency-Key of an attempt
   // whose outcome is unknown, so clicking again after a network error resends the same key.
   const [bookSeat] = useState(() => createBooker());
+  // The live watcher of the event shown, so refresh() below can use it.
+  const watcher = useRef<ReturnType<typeof watchEvent> | null>(null);
 
   useEffect(() => {
     // Ignore a late answer for an id we've already navigated away from.
     let current = true;
+    let first = true;
     setState({ kind: "loading" });
     setBookingState({ kind: "idle" });
     setMyBooking(null);
-    void getEvent(id).then(async (result) => {
-      if (!current) return;
-      if (result.ok) {
-        setState({ kind: "loaded", event: result.data });
+    // Opens the stream, fetches the event, and calls onEvent with the
+    // newest copy every time it changes (never an older version).
+    const watching = watchEvent(id, {
+      onEvent(event) {
+        if (!current) return;
+        setState({ kind: "loaded", event });
+        // Our own booking: asked once, when the event first loads. Live
+        // messages only say how many seats are left, not whose they are.
+        if (!first) return;
+        first = false;
         if (userId === null) return;
-        const mine = await getMyBooking(result.data.id);
-        if (current && mine.ok) setMyBooking(mine.data);
-      }
-      // 400: the id can't be an event id ("/events/abc"); for a visitor
-      // that's the same as an event that doesn't exist.
-      else if (result.status === 404 || result.status === 400) setState({ kind: "notFound" });
-      else setState({ kind: "error", message: result.message });
+        void getMyBooking(event.id).then((mine) => {
+          if (current && mine.ok) setMyBooking(mine.data);
+        });
+      },
+      onFetchFailed(result) {
+        if (!current) return;
+        // 400: the id can't be an event id ("/events/abc"); for a visitor
+        // that's the same as an event that doesn't exist.
+        if (result.status === 404 || result.status === 400) setState({ kind: "notFound" });
+        else setState({ kind: "error", message: result.message });
+      },
     });
+    watcher.current = watching;
     return () => {
       current = false;
+      // Leaving the page (or switching event) closes the stream; without
+      // this the browser would keep the connection open in the background.
+      watching.stop();
+      watcher.current = null;
     };
   }, [id, userId]);
 
@@ -67,9 +87,10 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
   // changed (ours, or someone else's): show the server's current copy, and
   // what it says about our booking (e.g. a failed cancel because we had
   // already cancelled in another tab).
+  // The event goes through the watcher, so this fetch can't overwrite a
+  // newer live update that arrived meanwhile.
   async function refresh() {
-    const [fresh, mine] = await Promise.all([getEvent(String(event.id)), getMyBooking(event.id)]);
-    if (fresh.ok) setState({ kind: "loaded", event: fresh.data });
+    const [, mine] = await Promise.all([watcher.current?.refresh(), getMyBooking(event.id)]);
     if (mine.ok) setMyBooking(mine.data);
   }
 

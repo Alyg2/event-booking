@@ -4,6 +4,7 @@ import { cursorKeySchema, type CursorKey } from "../events/schemas.js";
 import { eventNotFound } from "../events/service.js";
 import { buildPage, decodeCursor, type Page } from "../pagination.js";
 import { isUniqueViolation } from "../pg-errors.js";
+import type { LiveUpdate } from "../live.js";
 import { withTransaction } from "../transaction.js";
 import type { BookingsWhen, ListMyBookingsQuery } from "./schemas.js";
 
@@ -167,6 +168,30 @@ export function mapBookingInsertError(err: unknown): unknown {
   return err;
 }
 
+// The event columns a live update (issue 018) carries, as the UPDATE that
+// changed the row RETURNs them: the values right after this change.
+const LIVE_COLUMNS = `id, version, total_seats - seats_booked AS seats_left, status, title, location, starts_at`;
+type LiveRow = {
+  id: number;
+  version: number;
+  seats_left: number;
+  status: "scheduled" | "cancelled";
+  title: string;
+  location: string;
+  starts_at: Date;
+};
+function liveUpdateOfRow(row: LiveRow): LiveUpdate {
+  return {
+    eventId: row.id,
+    version: row.version,
+    seatsLeft: row.seats_left,
+    status: row.status,
+    title: row.title,
+    location: row.location,
+    startsAt: row.starts_at.toISOString(),
+  };
+}
+
 // THE booking gate: one conditional UPDATE that checks and takes a seat in
 // a single statement. The WHERE holds every rule (exists, scheduled, not
 // started by the DATABASE clock, a seat free). Postgres locks the row
@@ -178,11 +203,7 @@ export function mapBookingInsertError(err: unknown): unknown {
 export const TAKE_SEAT_SQL = `UPDATE events
 SET seats_booked = seats_booked + 1, version = version + 1, updated_at = now()
 WHERE id = $1 AND status = 'scheduled' AND starts_at > now() AND seats_booked < total_seats
-RETURNING version, total_seats - seats_booked AS seats_left`;
-
-// What the event looks like after the seat was taken; what the live update
-// (issue 018) will publish after commit.
-type SeatTaken = { version: number; seatsLeft: number };
+RETURNING ${LIVE_COLUMNS}`;
 
 // The Idempotency-Key of a booking request, and the fingerprint of the
 // request it came with (see idempotency.ts).
@@ -215,13 +236,22 @@ export type BookingsService = {
   listMine(userId: number, query: ListMyBookingsQuery): Promise<Page<MyBooking>>;
 };
 
-export function createBookingsService({ db }: { db: pg.Pool }): BookingsService {
+export function createBookingsService({
+  db,
+  publish,
+}: {
+  db: pg.Pool;
+  // Announce a committed change (live.ts). Never throws.
+  publish: (update: LiveUpdate) => Promise<void>;
+}): BookingsService {
   // Step 1 of a booking: take a seat, or throw the reason there isn't one.
-  async function takeSeat(client: pg.PoolClient, userId: number, eventId: number): Promise<SeatTaken> {
+  // Returns the event as it is after the seat was taken: what the live
+  // update publishes after commit.
+  async function takeSeat(client: pg.PoolClient, userId: number, eventId: number): Promise<LiveUpdate> {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
-      const taken = await client.query<{ version: number; seats_left: number }>(TAKE_SEAT_SQL, [eventId]);
+      const taken = await client.query<LiveRow>(TAKE_SEAT_SQL, [eventId]);
       const row = taken.rows[0];
-      if (row) return { version: row.version, seatsLeft: row.seats_left };
+      if (row) return liveUpdateOfRow(row);
 
       // Zero rows: no seat was taken and nothing is locked. Look up why, so
       // the user gets a precise message. Under READ COMMITTED this SELECT
@@ -314,6 +344,10 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
       // everything rolls back: a failed booking INSERT gives the seat back,
       // and the key row goes too, so a failed attempt stores nothing and a
       // retry with the same key simply runs again.
+      // Set inside the transaction when a seat is taken; read after commit.
+      // ("as": TypeScript doesn't see the assignment inside the callback and
+      // would otherwise decide seat is always null.)
+      let seat = null as LiveUpdate | null;
       const result = await withTransaction(db, async (client): Promise<BookResult> => {
         // Step 0: the key first, so a concurrent repeat waits on it.
         const replay = await claimKey(client, userId, idempotency);
@@ -322,7 +356,7 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
         // to THAT request.
         if (replay) return replay;
 
-        await takeSeat(client, userId, eventId);
+        seat = await takeSeat(client, userId, eventId);
 
         let inserted: pg.QueryResult<BookingRow>;
         try {
@@ -346,11 +380,13 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
         );
         return { status: 201, booking, replayed: false };
       });
-      // Committed. AFTER COMMIT hooks go here: publish the live update
-      // { eventId, version, seatsLeft } from takeSeat's result (issue 018).
-      // Never before commit: a rolled-back booking must never be announced.
-      // Not for a replay either: it changed nothing.
+      // Committed (withTransaction only returns after COMMIT; if anything
+      // threw, it rolled back and we never get here). Only now announce
+      // the new seat count. Never before commit: a booking that then rolled
+      // back would have been announced. Not for a replay: it changed
+      // nothing, and seat stays null.
       // (No list cache invalidation: bookings don't invalidate it, PRD.)
+      if (seat && !result.replayed) void publish(seat);
       return result;
     },
 
@@ -365,6 +401,8 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
     },
 
     async cancel(userId, bookingId) {
+      // Set only by the request that actually freed the seat.
+      let freed = null as LiveUpdate | null;
       const booking = await withTransaction(db, async (client): Promise<Booking> => {
         // Step 1: lock the booking's EVENT row first. Booking (book above)
         // also locks the event row first (the gate UPDATE) and only then
@@ -402,11 +440,15 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
         if (row) {
           // Step 3: only now, and only for the request that changed the row,
           // give the seat back. version goes up as on every event change.
-          await client.query(
+          const updated = await client.query<LiveRow>(
             `UPDATE events SET seats_booked = seats_booked - 1, version = version + 1, updated_at = now()
-             WHERE id = $1`,
+             WHERE id = $1
+             RETURNING ${LIVE_COLUMNS}`,
             [row.event_id],
           );
+          const after = updated.rows[0];
+          if (!after) throw new Error(`event ${row.event_id} vanished while locked`);
+          freed = liveUpdateOfRow(after);
           return toBooking(row);
         }
 
@@ -424,9 +466,9 @@ export function createBookingsService({ db }: { db: pg.Pool }): BookingsService 
         if (event.started) throw new AppError(409, "EVENT_STARTED", "The event has already started");
         throw new Error(`booking ${bookingId} is active and cancellable, yet the UPDATE matched nothing`);
       });
-      // Committed. AFTER COMMIT hook goes here: publish the live update
-      // { eventId, version, seatsLeft } for the freed seat (issue 018), only
-      // when this request changed the row (not for a repeat).
+      // Committed. Announce the freed seat, only if this request changed the
+      // row (a repeat leaves freed null).
+      if (freed) void publish(freed);
       return booking;
     },
 

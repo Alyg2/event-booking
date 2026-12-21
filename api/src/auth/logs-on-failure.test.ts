@@ -5,6 +5,7 @@ import { createApp } from "../app.js";
 import { createLogger } from "../logger.js";
 import { TEST_BCRYPT_COST, TEST_JWT_SECRET } from "../testing/app.js";
 import { unavailableRedis } from "../testing/redis.js";
+import { noLiveUpdates } from "../testing/live.js";
 
 // When the database is down, signup and login fail with a 500 and the error
 // is logged. The log line must not carry the submitted password.
@@ -17,6 +18,7 @@ const app = createApp({
   logger: createLogger({ write: (line) => logs.push(line) }),
   db,
   redis,
+  live: noLiveUpdates(),
   jwtSecret: TEST_JWT_SECRET,
   bcryptCost: TEST_BCRYPT_COST,
 });

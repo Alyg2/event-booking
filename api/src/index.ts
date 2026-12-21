@@ -2,6 +2,7 @@ import { Redis } from "ioredis";
 import pg from "pg";
 import { createApp } from "./app.js";
 import { ConfigError, loadConfig, type Config } from "./config.js";
+import { createLiveUpdates } from "./live.js";
 import { createLogger } from "./logger.js";
 
 // The only file that touches the real world: it reads the environment, opens
@@ -42,10 +43,21 @@ const redis = new Redis(config.REDIS_URL, {
 // ioredis reconnects by itself; log errors instead of letting them go unhandled.
 redis.on("error", (err) => logger.warn("redis error", { err }));
 
+// Live updates need a second connection: one that has run SUBSCRIBE can do
+// nothing else. Unlike the main client it keeps ioredis's offline queue on
+// (the default): the only command it ever sends is SUBSCRIBE, sent once at
+// startup, and if Redis isn't reachable yet that SUBSCRIBE should wait and
+// go out on connect rather than fail for good. No request ever waits on it.
+// After a reconnect ioredis re-subscribes by itself (autoResubscribe).
+const subscriber = new Redis(config.REDIS_URL);
+subscriber.on("error", (err) => logger.warn("redis subscriber error", { err }));
+const live = createLiveUpdates({ publisher: redis, subscriber, logger });
+
 const app = createApp({
   logger,
   db,
   redis,
+  live,
   jwtSecret: config.JWT_SECRET,
   webDistDir: config.WEB_DIST_DIR,
   trustProxyHops: config.TRUST_PROXY_HOPS,
@@ -75,11 +87,18 @@ async function shutdown(signal: string): Promise<void> {
     process.exit(1);
   }, 10_000).unref();
 
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  // server.close() waits for every open connection to finish, and an SSE
+  // stream never finishes by itself. So stop taking new connections, then
+  // end the streams (browsers reconnect, to another instance if there is
+  // one), then wait.
+  const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+  await live.close();
+  await closed;
   await db.end();
   // quit() is refused while Redis is unreachable (no offline queue), so
   // fall back to just closing the socket.
   await redis.quit().catch(() => redis.disconnect());
+  subscriber.disconnect();
   logger.info("shutdown complete");
 }
 

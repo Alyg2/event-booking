@@ -11,12 +11,15 @@ import { AppError, errorHandler } from "./errors.js";
 import { eventsRouter } from "./events/routes.js";
 import { createEventsService } from "./events/service.js";
 import { healthRouter } from "./health.js";
+import type { LiveUpdates } from "./live.js";
 import type { Logger } from "./logger.js";
 
 type AppDeps = {
   logger: Logger;
   db: pg.Pool;
   redis: Redis;
+  // Live seat counts over SSE (live.ts): publish after commit, open streams.
+  live: LiveUpdates;
   // Signs and verifies access tokens (JWT_SECRET).
   jwtSecret: string;
   // bcrypt cost factor. Default 10 (about 60 ms per hash); tests use 4.
@@ -39,6 +42,7 @@ export function createApp({
   logger,
   db,
   redis,
+  live,
   jwtSecret,
   bcryptCost = 10,
   now = () => new Date(),
@@ -52,15 +56,16 @@ export function createApp({
   app.use(express.json());
 
   const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
-  const events = createEventsService({ db });
-  const bookings = createBookingsService({ db });
+  // Both services announce committed changes through live.publish.
+  const events = createEventsService({ db, publish: live.publish });
+  const bookings = createBookingsService({ db, publish: live.publish });
 
   const v1 = express.Router();
   v1.use(healthRouter({ logger, db, redis }));
   // Rate limits share the app's clock, so tests can move to the next window.
   const limits = { redis, logger, now };
   v1.use(authRouter(auth, limits));
-  v1.use(eventsRouter({ events, auth, now, limits }));
+  v1.use(eventsRouter({ events, auth, now, limits, live }));
   v1.use(bookingsRouter({ bookings, auth, limits }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.
   v1.use(() => {

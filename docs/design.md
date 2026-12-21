@@ -11,8 +11,12 @@ browser had to send messages on this channel, which it doesn't.
 
 - Messages are published only after the booking transaction commits, so a
   rolled-back booking is never announced.
-- Messages carry absolute values (`{ eventId, version, seatsLeft, status }`),
-  not deltas, so a lost or duplicate message is corrected by the next one.
+- Messages carry absolute values (`{ eventId, version, seatsLeft, status,
+  title, location, startsAt }`), not deltas, so a lost or duplicate message
+  is corrected by the next one. Title, place and time are included so the
+  page updates live when they change (PRD user story 7); the description is
+  left out (it can be long and goes to every watcher) and comes with the
+  next fetch.
 - Absolute values alone don't survive reordering: with two API instances, an
   older message can arrive after a newer one. `events.version` is incremented
   in the same `UPDATE` as every change to the event, and is sent in every SSE

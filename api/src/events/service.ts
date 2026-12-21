@@ -1,5 +1,6 @@
 import type pg from "pg";
 import { AppError } from "../errors.js";
+import type { LiveUpdate } from "../live.js";
 import { isCheckViolation } from "../pg-errors.js";
 import { buildPage, decodeCursor, type Page } from "../pagination.js";
 import {
@@ -261,7 +262,27 @@ SET title = COALESCE($3::text, title),
 WHERE id = $1 AND organizer_id = $2 AND status = 'scheduled' AND starts_at > now()
 RETURNING id`;
 
-export function createEventsService({ db }: { db: pg.Pool }): EventsService {
+// The live update (issue 018) that describes an event as it is now.
+export function liveUpdateOf(event: PublicEvent): LiveUpdate {
+  return {
+    eventId: event.id,
+    version: event.version,
+    seatsLeft: event.seatsLeft,
+    status: event.status,
+    title: event.title,
+    location: event.location,
+    startsAt: event.startsAt,
+  };
+}
+
+export function createEventsService({
+  db,
+  publish,
+}: {
+  db: pg.Pool;
+  // Announce a committed change (live.ts). Never throws.
+  publish: (update: LiveUpdate) => Promise<void>;
+}): EventsService {
   async function getOne(id: number): Promise<PublicEvent | null> {
     const { rows } = await db.query<PublicEventRow>(`${PUBLIC_EVENT_SELECT} WHERE e.id = $1`, [id]);
     return rows[0] ? toPublicEvent(rows[0]) : null;
@@ -365,13 +386,15 @@ export function createEventsService({ db }: { db: pg.Pool }): EventsService {
           [id, userId],
         );
         if (updated.rowCount === 1) {
-          // AFTER COMMIT hooks go here, only on a real change (not on the
-          // idempotent repeat below): publish the live update with the new
-          // version (issue 018) and invalidate the public list cache
-          // (issue 019). The UPDATE above is its own transaction, so by this
-          // line it is committed.
+          // AFTER COMMIT, only on a real change (not on the idempotent
+          // repeat below). The UPDATE above is its own transaction, so by
+          // this line it is committed. Publish the live update (issue 018);
+          // invalidate the public list cache here too (issue 019).
           const event = await getOne(id);
           if (!event) throw new Error(`event ${id} vanished right after cancel`);
+          // Not awaited: the answer to the organizer doesn't wait for Redis,
+          // and publish never throws (a failure is logged).
+          void publish(liveUpdateOf(event));
           return event;
         }
 
@@ -427,12 +450,12 @@ export function createEventsService({ db }: { db: pg.Pool }): EventsService {
           throw err;
         }
         if (rowCount === 1) {
-          // AFTER COMMIT hooks go here, as in cancel: publish the live
-          // update with the new version (issue 018) and invalidate the
-          // public list cache (issue 019). The UPDATE is its own
-          // transaction, so by this line it is committed.
+          // AFTER COMMIT, as in cancel: the UPDATE is its own transaction,
+          // so by this line it is committed. Publish the live update (issue
+          // 018); invalidate the public list cache here too (issue 019).
           const event = await getOne(id);
           if (!event) throw new Error(`event ${id} vanished right after edit`);
+          void publish(liveUpdateOf(event));
           return event;
         }
 

@@ -2726,3 +2726,263 @@ cancelled and past events. Noted in docs/todo-for-aly.md to confirm.
 9. Why not count only successful bookings? *A failed request still costs a
    transaction; abuse looks like many failures (e.g. 409s), so they must
    count.*
+
+## 018 Live seat count over SSE
+
+### What was built
+
+- `api/src/live.ts` (new, the "live updates" deep module). One factory,
+  `createLiveUpdates({ publisher, subscriber, logger, heartbeatMs })`, with a
+  small interface:
+  - `publish(update)`: sends `{ eventId, version, seatsLeft, status, title,
+    location, startsAt }` as JSON
+    to the Redis channel `event-updates`. It never throws: if Redis is down it
+    logs `live update not published` and returns. The change it describes is
+    already committed, so a Redis problem must not turn a successful booking
+    into an error.
+  - `openStream(eventId, res)`: turns an HTTP response into an SSE stream. It
+    adds `res` to a `Map<eventId, Set<Response>>` *first*, then sends the
+    headers (`Content-Type: text/event-stream`, `Cache-Control: no-cache,
+    no-transform`, `Connection: keep-alive`, `X-Accel-Buffering: no`) with
+    `res.flushHeaders()`. It starts a `setInterval` that writes `: ping` every
+    25 s, and on the response's `close` event removes the connection and
+    clears the timer.
+  - When a message arrives on the subscriber connection, it is validated with
+    zod (anything malformed is logged and dropped), and written as
+    `data: <json>\n\n` to every response in that event's Set, and nobody else.
+  - `connectionCount()` (for tests), `ready` (resolves once Redis confirms the
+    SUBSCRIBE), `close()` (ends every stream and unsubscribes, for shutdown).
+- `api/src/events/routes.ts`: `GET /v1/events/:id/stream`. Validates the id,
+  checks the event exists (normal JSON `404 EVENT_NOT_FOUND` while it's still
+  a normal request), then hands the response to `live.openStream`. Public, no
+  login: the seat count is public anyway.
+- `api/src/bookings/service.ts`: `createBookingsService({ db, publish })`.
+  - `book`: the gate UPDATE's `RETURNING` gives the event's columns right
+    after the seat was taken (`LIVE_COLUMNS`: id, version, seats left,
+    status, title, location, starts_at), and `takeSeat` turns them into the
+    live update. That value is saved in a variable inside the
+    transaction, and `publish` is called only after `withTransaction` has
+    returned (i.e. after COMMIT), and only if a seat was really taken (a
+    replay leaves it null).
+  - `cancel`: the UPDATE that gives the seat back now has
+    `RETURNING ${LIVE_COLUMNS}` too; only the
+    request that actually flipped the booking sets the update, and it is
+    published after commit.
+- `api/src/events/service.ts`: `createEventsService({ db, publish })`. Cancel
+  and edit publish `liveUpdateOf(event)` (the live fields of the event they
+  return, including the new title, place and time after an edit) only on the `rowCount === 1` path: the real change. The repeat
+  cancel and the refused edits publish nothing.
+- `api/src/app.ts`: `createApp` takes `live` and passes `live.publish` to
+  both services and `live` to the events router.
+- `api/src/index.ts`: a second Redis connection, `subscriber`, for SUBSCRIBE,
+  with ioredis's offline queue left on (see concepts). On shutdown:
+  `server.close()` (no new connections), then `live.close()` (end every SSE
+  stream), then wait for the server to finish, then close Postgres and both
+  Redis connections. Without ending the streams, `server.close()` would wait
+  for them forever (until the 10 s forced exit).
+- `api/src/testing/sse.ts` (new): `startServer(app)` (a real server on a free
+  port; `close()` also cuts open streams), `openSse(url)` (an SSE client on
+  `node:http` that parses frames: `next()`, `nextMessage()`, `body()`,
+  `close()`; every wait has a 2 s limit so a broken test fails instead of
+  hanging), `waitFor(check)` (re-checks each event-loop turn, no fixed sleeps).
+  Supertest can't be used for streams: it waits for the response to end.
+- `api/src/testing/app.ts`: `useTestApp` now builds a real `live` with its own
+  subscriber connection, waits for `live.ready` in `beforeAll`, closes it in
+  `afterAll`, and returns `live`. New option `heartbeatMs`.
+- `api/src/testing/live.ts` (new): `noLiveUpdates()` for the few tests that
+  call `createApp` directly and never open a stream (health, app, logging).
+- `api/src/live.test.ts` (new, 9 tests): headers; a message reaches only that
+  event's streams; every watcher gets it; two instances fan out through
+  Redis; `: ping` with `heartbeatMs: 20`; a hang-up is forgotten; `close()`
+  ends streams; malformed channel messages are ignored and logged; a failed
+  publish (Redis down) is logged and doesn't throw.
+- `api/src/events/stream.test.ts` (new, 14 tests, real HTTP, real Postgres
+  and Redis): 404 and 400; a booking announces the new version and seat
+  count; EVENT_FULL, a rolled-back booking (ALREADY_BOOKED after the seat was
+  taken), an idempotent replay, a repeat booking cancel, a repeat event
+  cancel and a refused edit announce nothing; cancel booking, cancel event
+  and edit announce; **two instances** (`a` and `b`, each its own app and
+  subscriber on Redis DB 1): a booking through A reaches a stream on B;
+  disconnect cleanup; with Redis down a booking still succeeds.
+- `web/src/live.ts` (new): pure rules `newer(current, incoming)`,
+  `applyUpdate(event, update)`, `parseLiveUpdate(text)`, and
+  `watchEvent(id, { onEvent, onFetchFailed })`, which opens the
+  `EventSource`, fetches the event, refetches on every `open` (first connect
+  and every reconnect), lays newer messages over the event, and returns
+  `stop()` and `refresh()`. EventSource and fetch are parameters, so it is
+  tested with fakes.
+- `web/src/live.test.ts` (new, 19 tests): the version rules; stream opened
+  before the fetch; an older message ignored; a message that beats the first
+  fetch is kept if newer; refetch on reconnect with out-of-order answers;
+  404 closes the stream; a failed refetch keeps the page; `stop()`.
+- `web/src/pages/EventPage.tsx`: uses `watchEvent` in its effect and calls
+  `stop()` in the cleanup (leaving the page closes the stream). The page's
+  own refresh after Book/Cancel goes through the watcher, so a slow fetch
+  can't overwrite a newer live update. The Book/Cancel button follows live
+  changes (sold out, event cancelled) because it is derived from the event.
+- README: the endpoint, the message format, and `curl -N`.
+
+### Follow-up: time and place update live too
+
+PRD user story 7 says the page updates live when the event is cancelled
+*or its time or location changes*. The first version sent only seats and
+status, so a moved event only showed on the next fetch. Now every message
+also carries `title`, `location` and `startsAt`:
+
+- `api/src/live.ts`: the zod schema has the three new string fields, so
+  only they (and the old four) ever reach a browser.
+- `api/src/events/service.ts`: `liveUpdateOf` copies them from the event;
+  the edit path already published it, so an edit now announces its new
+  values.
+- `api/src/bookings/service.ts`: booking and cancelling also send them
+  (from the same `RETURNING`), so every message is a complete "live" copy
+  and the page never mixes an old place with a new version.
+- `web/src/live.ts`: `parseLiveUpdate` requires the new fields and
+  `applyUpdate` lays them over the event, under the same "only if the
+  version is higher" rule.
+- Why the title but not the description: all three are short and equally
+  simple to send; the description can be long and would go to every
+  watcher on every booking, so it waits for the next fetch.
+- Tests: a stream test edits the location and time and expects them in the
+  message; web tests check they are applied when newer, ignored when older,
+  and that a message missing them is rejected.
+
+### Concepts, with examples
+
+- **Polling vs long polling vs SSE vs WebSockets.** Polling: the page asks
+  "how many seats?" every 5 s; simple, but 1,000 open pages = 200 requests a
+  second, mostly answered "same as before", and updates are up to 5 s late.
+  Long polling: the server holds each request open until something changes,
+  then the client asks again; fewer empty answers, but a new request per
+  update. SSE: one long HTTP response the server keeps writing to; one-way,
+  server to browser. WebSockets: a two-way channel after an HTTP "upgrade",
+  needs its own protocol handling and a library. Our data only flows one way
+  (the browser never sends anything on this channel; bookings are normal
+  POSTs), so SSE is the simplest thing that fits: plain HTTP, built into
+  browsers, automatic reconnect, no dependency.
+- **The SSE wire format.** Text, one frame per blank line:
+  `data: {"eventId":1,"version":7,"seatsLeft":38,"status":"scheduled"}\n\n`.
+  A line starting with `:` is a comment that the browser ignores
+  (`: ping\n\n`). The browser's `EventSource` reads frames and fires a
+  `message` event per `data:` frame. If the connection drops it reconnects by
+  itself after a few seconds and fires `open` again. A 404 (not
+  `text/event-stream`) makes it give up for good, which is why the existence
+  check comes before `openStream`.
+- **Heartbeats and idle proxies.** Between the browser and us sit proxies
+  (Render's, a company proxy, nginx in issue 022). Many close a connection
+  that has sent nothing for 30 to 60 s. A booking might not happen for
+  minutes, so every 25 s we send `: ping`: a few bytes that count as traffic.
+  `X-Accel-Buffering: no` tells nginx not to collect output in a buffer, and
+  `no-transform` tells proxies not to compress it (compression would hold
+  bytes back until a block fills).
+- **Redis pub/sub fan-out across instances.** Each API instance only knows
+  its own connections. Example: Ann's browser is connected to instance B;
+  Bob's booking is handled by instance A. A commits and runs `PUBLISH
+  event-updates {...}`. Redis sends the message to every connection
+  subscribed to `event-updates`: both A's and B's subscriber. B looks up
+  event 1 in its Map, finds Ann's response, and writes the frame. A finds no
+  watchers and does nothing. Pub/sub is fire-and-forget: Redis doesn't store
+  the message, and an instance that is disconnected at that moment never
+  gets it. That's acceptable because of the next two points.
+- **Publish after commit, never before or inside the transaction.** Inside
+  the transaction the change isn't real yet. Example: Ann already has a
+  seat; she books again. The gate UPDATE takes a second seat (seats left 8),
+  then the one-active-booking index refuses the INSERT, and everything rolls
+  back (seats left still 9). If we had published right after the UPDATE,
+  every browser would show 8 for a seat that was never taken. So publish
+  runs after `withTransaction` returns, which only happens after COMMIT. The
+  test "never announces a rolled-back booking" does exactly this, and it
+  fails if you move `publish` into the transaction (I tried). The trade-off:
+  if the process dies between COMMIT and PUBLISH the message is lost, and
+  the next message or a refetch fixes it.
+- **Absolute values + version handle loss, duplicates and reordering.** A
+  message says "38 seats left, version 7", not "one fewer". A duplicate
+  changes nothing; a lost one is overwritten by the next. Order: two
+  bookings commit on two instances; their messages could reach a browser in
+  the wrong order (version 8 then version 7). The browser keeps the higher
+  version (`newer`) and ignores 7, so it never jumps back to a stale count.
+  `version` goes up in the same UPDATE as the change, so it orders changes
+  exactly as Postgres did.
+- **Refetch on reconnect: the database is the source of truth.** The stream
+  is a hint. Example: Ann's laptop sleeps for 10 minutes; 5 bookings happen;
+  pub/sub didn't keep them. When EventSource reconnects it fires `open`, and
+  the page fetches `GET /v1/events/:id`, which reads Postgres. The page opens
+  the stream first and fetches on `open`, because the server registers the
+  connection before it answers: any change after that comes as a message,
+  any change before it is in the fetch. A message that arrives before the
+  first fetch answers is kept and applied if it's newer than the fetch.
+- **Connection cleanup and memory leaks.** Each open stream is a Response in
+  a Map plus a timer. If we never removed them, every closed tab would leave
+  both behind forever: memory grows, and the timer keeps writing to a dead
+  socket. The response's `close` event fires when the browser goes away, and
+  the cleanup deletes the entry and clears the timer (the test checks
+  `connectionCount()` drops to 0). On the browser side, the page closes its
+  EventSource when you leave it.
+- **Why the subscriber needs its own connection.** After `SUBSCRIBE`, Redis
+  puts that connection in "subscriber mode": it may only (un)subscribe or
+  ping. If the rate limiter's `INCR` went down it, Redis would refuse it. So
+  `index.ts` opens a second connection. Its options differ on purpose: the
+  main client has `enableOfflineQueue: false` so requests fail fast while
+  Redis is down; the subscriber keeps the offline queue (the default)
+  because its only command is the one SUBSCRIBE at startup, which should
+  wait for the connection rather than fail for good, and no request ever
+  waits on it. After a reconnect ioredis re-sends the SUBSCRIBE itself
+  (`autoResubscribe`).
+- **Not holding up graceful shutdown.** `server.close()` waits for open
+  connections to finish, and an SSE response never finishes. So shutdown
+  ends the streams itself (`live.close()`); browsers see the end and
+  reconnect, behind a load balancer to another instance.
+
+### Interview lines
+
+- "Seat updates are one-way, so I used Server-Sent Events: plain HTTP,
+  built into the browser with auto-reconnect, no WebSocket library."
+- "Each instance holds its own SSE connections; Redis pub/sub fans every
+  update out to all instances, so a booking on server A reaches a browser on
+  server B. I have a test with two app instances on one Redis that proves it."
+- "I publish only after commit. A rolled-back booking is never announced;
+  there's a test where the seat is taken and then the transaction rolls
+  back, and the stream stays silent."
+- "Messages carry absolute values and the event's version, so loss and
+  duplicates don't matter, and the client ignores anything older than what
+  it has, so reordering doesn't either."
+- "Pub/sub is fire-and-forget, so the client refetches over REST on every
+  reconnect. The database is the source of truth; the stream is a hint."
+- "Every 25 seconds I send an SSE comment so idle proxies don't cut the
+  connection, and I clean up each connection on close so closed tabs don't
+  leak memory or timers."
+
+### Explain-back questions
+
+1. Why SSE and not WebSockets? *Data only flows server to browser; SSE is
+   plain HTTP, built in, auto-reconnects, needs no library.*
+2. What does one message look like on the wire? *`data: {json}` then a blank
+   line. A line starting with `:` is a comment.*
+3. Why `: ping` every 25 s? *Proxies close connections that look idle
+   (often after 30 to 60 s).*
+4. Ann is on instance B, Bob books on A. How does Ann see it? *A publishes
+   to Redis; B's subscriber gets it and writes it to Ann's stream.*
+5. Why publish after commit? *Before commit the change may still roll back;
+   we'd announce a seat that was never taken.*
+6. What if Redis is down when we publish? *The booking still succeeds (it's
+   committed); the failure is logged; the next message or a refetch fixes
+   the browser.*
+7. Messages for version 8 then 7 arrive. What does the page show? *Version
+   8; 7 is older and ignored.*
+8. Why does the page refetch on every reconnect? *Pub/sub keeps nothing, so
+   messages sent while disconnected are lost; the database has the truth.*
+9. Why open the stream before fetching? *So no change falls between the
+   fetch and the subscription; the refetch on `open` closes the gap.*
+10. Does an idempotent replay publish? *No, it changed nothing.*
+11. Why a separate Redis connection for SUBSCRIBE? *A subscribed connection
+    can't run other commands, like the rate limiter's INCR.*
+12. What happens when a browser tab closes? *The response's `close` event
+    fires; we remove it from the Map and clear its timer.*
+13. Why must shutdown end the streams? *`server.close()` waits for every
+    connection to finish and an SSE stream never does.*
+14. Why is the 404 checked before switching to SSE? *Once headers are sent
+    we can't send a JSON error; and EventSource stops retrying on a 404.*
+15. An organizer moves the event to another hall. How does an open page
+    find out? *The edit publishes a message with the new location and a
+    higher version; the page applies it. The description is not sent; it
+    comes with the next fetch.*

@@ -189,6 +189,7 @@ compiled JavaScript.
 | `POST /v1/events`      | Needs a token. Body `{ title, description?, location, startsAt, totalSeats }`. `201` event + `Location: /v1/events/:id`. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED` |
 | `GET /v1/events`       | Public. Query `limit` (1 to 50, default 20), `cursor`, `from`, `to`. `200 { data, nextCursor }`, events ordered by start time. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR` |
 | `GET /v1/events/:id`   | Public. `200` event. `404 EVENT_NOT_FOUND`; `400 VALIDATION_FAILED` if the id isn't a positive whole number in range |
+| `GET /v1/events/:id/stream` | Public. Live seat count as Server-Sent Events (see "Live seat count" below). `200 text/event-stream` that stays open. `404 EVENT_NOT_FOUND` and `400 VALIDATION_FAILED` as normal JSON errors, before the stream starts |
 | `POST /v1/events/:id/cancel` | Needs a token; organizer only. `200` the cancelled event (`status: "cancelled"`, `cancelledAt` set, `version` + 1). Idempotent: cancelling again is `200` with the same event and no new version. Bookings are untouched. `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event), `404 EVENT_NOT_FOUND`, `409 EVENT_STARTED` |
 | `PATCH /v1/events/:id` | Needs a token; organizer only. API only (no edit screen in v1). Body: any of `title`, `description`, `location`, `startsAt`, `totalSeats` (same limits as create; at least one; any other field is `400`). Only the fields sent change. `200` the updated event; `version` + 1 on every edit; `detailsChangedAt` is set only when `startsAt` or `location` really changes. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `404 EVENT_NOT_FOUND`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 SEATS_BELOW_BOOKED` (`totalSeats` lower than the seats already booked). Last write wins |
 | `GET /v1/events/:id/attendees` | Needs a token; organizer only. Who has booked: active bookings only (cancelled ones are left out), oldest booking first (ties by booking id). Works on cancelled and past events too. Query `limit` (1 to 50, default 20), `cursor` (only valid for the same event's list). Each item: `{ bookingId, displayName, email, bookedAt }`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event: the event is public, so this reveals nothing), `404 EVENT_NOT_FOUND`. Emails appear only here; the public event endpoints never include attendees |
@@ -345,6 +346,43 @@ Every error uses one format:
 - Browsers accept `Secure` cookies on `http://localhost` (Chrome, Firefox,
   Edge), so local development works without HTTPS. Safari may not; use
   another browser locally.
+
+### Live seat count (Server-Sent Events)
+
+`GET /v1/events/:id/stream` keeps the connection open and sends one message
+after every committed change to the event (a booking, a cancelled booking,
+the event being cancelled or edited):
+
+```text
+data: {"eventId":1,"version":7,"seatsLeft":38,"status":"scheduled","title":"Gig","location":"Hall","startsAt":"2030-01-01T19:00:00.000Z"}
+
+: ping
+```
+
+- Messages carry absolute values plus the event's `version` (the same
+  `version` as `GET /v1/events/:id`). A client keeps whichever copy has the
+  higher version and ignores older ones.
+- Each message has the seats, status, title, place and time as they are
+  after the change, so a moved or renamed event updates live. The
+  description is not sent; it comes with the next `GET /v1/events/:id`.
+- Sent only after the change commits; a refused or rolled-back booking and
+  an idempotent replay send nothing. Neither does a repeat cancel.
+- `: ping` is a comment, sent every 25 seconds so proxies don't close the
+  connection as idle. Browsers' `EventSource` ignores it.
+- Redis pub/sub (channel `event-updates`) carries each message to every API
+  instance, and each instance writes it to the streams it holds, so it works
+  with more than one server. Messages are not stored: if a client was
+  disconnected, it refetches the event when it reconnects (the web app does
+  this on every connect).
+- If Redis is down, changes still succeed; the lost message is logged
+  (`live update not published`).
+
+Watch it with curl (`-N` turns off curl's buffering) while you book in
+another terminal or in the browser:
+
+```sh
+curl -N localhost:3000/v1/events/1/stream
+```
 
 ### Rate limits
 

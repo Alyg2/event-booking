@@ -1,6 +1,7 @@
 import express from "express";
 import { requireAuth, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
+import type { LiveUpdates } from "../live.js";
 import { rateLimit, type RateLimitDeps } from "../rate-limit.js";
 import { parse } from "../validation.js";
 import {
@@ -18,11 +19,13 @@ export function eventsRouter({
   auth,
   now,
   limits,
+  live,
 }: {
   events: EventsService;
   auth: AuthService;
   now: () => Date;
   limits: RateLimitDeps;
+  live: LiveUpdates;
 }): express.Router {
   const router = express.Router();
   // 10 new events per user per hour (PRD): the public demo has no
@@ -58,6 +61,18 @@ export function eventsRouter({
     const event = await events.getOne(parse(eventIdSchema, req.params.id));
     if (!event) throw eventNotFound();
     res.json(event);
+  });
+
+  // Public: live seat count for one event, as Server-Sent Events. Each
+  // message is { eventId, version, seatsLeft, status, title, location,
+  // startsAt } (see live.ts), sent after a
+  // change commits, plus a ": ping" comment every 25 s. The existence check
+  // comes first, while this is still a normal request, so an unknown event
+  // gets the usual JSON 404 (EventSource then gives up instead of retrying).
+  router.get("/events/:id/stream", async (req, res) => {
+    const id = parse(eventIdSchema, req.params.id);
+    if (!(await events.getOne(id))) throw eventNotFound();
+    live.openStream(id, res);
   });
 
   // The caller's own events, cancelled and past ones included, newest

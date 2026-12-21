@@ -297,19 +297,50 @@ describe("GET /v1/me/bookings", () => {
   });
 
   it("finds the user's bookings through the user_id index", async () => {
-    // The join + ORDER BY e.starts_at can't come from one index (the sort
-    // column lives in events), so there is a Sort step over this user's
-    // rows; but the rows themselves are found with bookings_user_id_idx,
-    // not by reading every booking. Seq scans are off for this check only:
-    // on a tiny table a full scan is cheaper and the planner would pick it.
+    // On a near-empty table the planner can't tell plans apart (a full scan
+    // of 3 rows is as cheap as anything) and its choice flips with
+    // statistics noise. So this check runs against a realistic shape
+    // instead, like the attendee-list EXPLAIN test: 200 events (half past,
+    // half upcoming), 2,000 other users with 5 bookings each, and me with
+    // about 6, with fresh statistics (ANALYZE), all inside a transaction that is
+    // rolled back. Then finding my few rows through bookings_user_id_idx
+    // clearly beats reading all 10,000 bookings. The join + ORDER BY
+    // e.starts_at can't come from one index (the sort column lives in
+    // events), so a Sort over my few rows is expected; a full scan of
+    // bookings is not.
     const client = await db.connect();
     try {
       await client.query("BEGIN");
-      await client.query("SET LOCAL enable_seqscan = off");
+      await client.query(
+        `INSERT INTO events (organizer_id, title, location, starts_at, total_seats)
+         SELECT $1, 'Plan ' || n, 'Hall', now() + (n - 100) * interval '1 day', 1000
+         FROM generate_series(1, 200) AS n`,
+        [organizer.id],
+      );
+      await client.query(
+        `INSERT INTO users (email, password_hash, display_name)
+         SELECT 'plan' || n || '@example.com', 'x', 'Plan ' || n FROM generate_series(1, 2000) AS n`,
+      );
+      // Each other user books every 40th event (5 each); I book every 33rd (about 6).
+      await client.query(
+        `INSERT INTO bookings (event_id, user_id)
+         SELECT e.id, u.id FROM users u JOIN events e ON (u.id + e.id) % 40 = 0
+         WHERE u.email LIKE 'plan%' AND e.title LIKE 'Plan %'`,
+      );
+      await client.query(
+        `INSERT INTO bookings (event_id, user_id)
+         SELECT id, $1 FROM events WHERE title LIKE 'Plan %' AND id % 33 = 0`,
+        [me.id],
+      );
+      await client.query("ANALYZE users");
+      await client.query("ANALYZE events");
+      await client.query("ANALYZE bookings");
       for (const when of ["upcoming", "past"] as const) {
         const query = myBookingsPageQuery(me.id, when, { startsAt: "2030-01-01T10:00:00.000000Z", id: 5 }, 20);
         const { rows } = await client.query<{ "QUERY PLAN": string }>(`EXPLAIN ${query.text}`, query.values);
-        expect(rows.map((row) => row["QUERY PLAN"]).join("\n"), when).toContain("bookings_user_id_idx");
+        const plan = rows.map((row) => row["QUERY PLAN"]).join("\n");
+        expect(plan, when).toContain("bookings_user_id_idx");
+        expect(plan, when).not.toMatch(/Seq Scan on bookings/);
       }
     } finally {
       await client.query("ROLLBACK");

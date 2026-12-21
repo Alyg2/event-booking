@@ -1,10 +1,11 @@
 import bcrypt from "bcrypt";
 import { Redis } from "ioredis";
 import pg from "pg";
-import { afterAll, beforeEach } from "vitest";
+import { afterAll, beforeAll, beforeEach } from "vitest";
 import { createApp } from "../app.js";
 import { toUser, USER_COLUMNS, type User, type UserRow } from "../auth/service.js";
 import { signAccessToken } from "../auth/tokens.js";
+import { createLiveUpdates } from "../live.js";
 import { createLogger } from "../logger.js";
 import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./config.js";
 import { resetData } from "./reset.js";
@@ -26,9 +27,17 @@ export const TEST_PASSWORD = "correct horse battery";
 // unavailableRedis() to test behaviour during a Redis outage. poolMax sets
 // the size of the app's connection pool (pg's default is 10), e.g. 20 for a
 // concurrency test, so that many transactions really overlap in Postgres.
-export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number } = {}) {
+// heartbeatMs is the SSE heartbeat interval (default 25 s).
+//
+// Live updates (issue 018) are real: the app publishes through its Redis
+// client and listens on a subscriber connection of its own, so two test
+// apps in one file behave like two API instances sharing one Redis.
+export function useTestApp(
+  options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number; heartbeatMs?: number } = {},
+) {
   const db = new pg.Pool({ connectionString: TEST_DATABASE_URL, max: options.poolMax });
   const redis = new Redis(TEST_REDIS_URL);
+  const subscriber = new Redis(TEST_REDIS_URL);
   const logs: string[] = [];
   const logger = createLogger({ write: (line) => logs.push(line) });
 
@@ -37,15 +46,27 @@ export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis;
   let fixedNow: Date | null = null;
   const now = () => fixedNow ?? new Date();
 
+  const live = createLiveUpdates({
+    publisher: options.appRedis ?? redis,
+    subscriber,
+    logger,
+    heartbeatMs: options.heartbeatMs,
+  });
+
   const app = createApp({
     logger,
     db,
     redis: options.appRedis ?? redis,
+    live,
     jwtSecret: TEST_JWT_SECRET,
     bcryptCost: TEST_BCRYPT_COST,
     now,
     trustProxyHops: options.trustProxyHops,
   });
+
+  // Subscribed before the first test, so no published update is missed.
+  // (FLUSHDB in the resets doesn't touch pub/sub subscriptions.)
+  beforeAll(() => live.ready);
 
   beforeEach(async () => {
     logs.length = 0;
@@ -54,6 +75,8 @@ export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis;
   });
 
   afterAll(async () => {
+    await live.close();
+    subscriber.disconnect();
     await db.end();
     redis.disconnect();
     options.appRedis?.disconnect();
@@ -94,6 +117,7 @@ export function useTestApp(options: { trustProxyHops?: number; appRedis?: Redis;
     app,
     db,
     redis,
+    live,
     logs,
     createUser,
     setNow(date: Date | null) {

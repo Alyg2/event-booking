@@ -351,3 +351,31 @@ Nothing to set up. Decisions to confirm (say if you want any changed):
    (api/src/bookings/cancel.test.ts) moves the app clock one minute per
    round so its 20 booking requests don't hit the new limit. Its
    assertions are the same.
+
+## 018 Live seat count (SSE)
+
+Nothing to set up: it uses the same `REDIS_URL` (a second connection for
+SUBSCRIBE; Upstash's free plan allows plenty). Decisions to confirm:
+
+1. **What publishes:** a successful booking, a cancelled booking, a
+   cancelled event and an edit. Nothing for a refused or rolled-back
+   booking, an idempotent replay, a repeat cancel or a refused edit (they
+   change nothing).
+2. **Live messages extend the PRD's contract.** The PRD's endpoint table
+   says `{ eventId, version, seatsLeft, status }`, but user story 7 says the
+   page updates live when the time or location changes. So every message
+   now also carries `title`, `location` and `startsAt` (absolute values, same
+   version rule). The description is not sent (it can be long and goes to
+   every watcher); it shows on the next fetch. To confirm: update the PRD's
+   API table (`docs/prd.md`, `GET /events/:id/stream` row) to
+   `{ eventId, version, seatsLeft, status, title, location, startsAt }`, or
+   tell me to drop `title` if you want only story 7's time and place.
+3. **No limit on open streams per IP.** Each stream costs one socket and a
+   small timer; someone could open thousands. Not in the PRD, so not built.
+   If you want it: a per-IP cap in `live.ts` (e.g. 20 open streams) answering
+   `429`. Say if you'd like it as a follow-up issue.
+4. **Check after deploying:** on Render, open an event page, leave it for 2
+   minutes, then book from another browser. The count should still update
+   (proves the 25 s `: ping` keeps Render's proxy from closing the stream).
+   Or: `curl -N https://<your-app>.onrender.com/v1/events/1/stream` and see
+   `: ping` every 25 s.
