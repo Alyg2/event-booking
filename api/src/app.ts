@@ -3,29 +3,80 @@ import express from "express";
 import helmet from "helmet";
 import type { Redis } from "ioredis";
 import type pg from "pg";
+import { authRouter } from "./auth/routes.js";
+import { createAuthService } from "./auth/service.js";
+import { bookingsRouter } from "./bookings/routes.js";
+import { createBookingsService } from "./bookings/service.js";
 import { AppError, errorHandler } from "./errors.js";
+import { eventsRouter } from "./events/routes.js";
+import { createEventsService } from "./events/service.js";
 import { healthRouter } from "./health.js";
+import { createListCache } from "./list-cache.js";
+import type { LiveUpdates } from "./live.js";
 import type { Logger } from "./logger.js";
 
 type AppDeps = {
   logger: Logger;
   db: pg.Pool;
   redis: Redis;
+  // Live seat counts over SSE (live.ts): publish after commit, open streams.
+  live: LiveUpdates;
+  // Signs and verifies access tokens (JWT_SECRET).
+  jwtSecret: string;
+  // bcrypt cost factor. Default 10 (about 60 ms per hash); tests use 4.
+  bcryptCost?: number;
+  // The clock used for token expiry. Tests pass their own.
+  now?: () => Date;
   // Folder of the built web app. Set in production (single origin); in
   // development Vite serves the web app itself.
   webDistDir?: string;
+  // How many proxies sit in front of the app (Render: 1). Express then takes
+  // the client IP from X-Forwarded-For, counting that many entries from the
+  // right, which are the ones our proxies wrote. Default 0: trust no header.
+  // Never `true`: that trusts the leftmost entry, which the client can fake.
+  trustProxyHops?: number;
+  // Names this server in GET /v1/health (INSTANCE_ID, else the hostname), so
+  // behind a load balancer you can see which instance answered.
+  instanceId: string;
 };
 
 // Builds the app without starting a server, so tests can call it with Supertest
 // and pass in their own dependencies.
-export function createApp({ logger, db, redis, webDistDir }: AppDeps): express.Express {
+export function createApp({
+  logger,
+  db,
+  redis,
+  live,
+  jwtSecret,
+  bcryptCost = 10,
+  now = () => new Date(),
+  webDistDir,
+  trustProxyHops = 0,
+  instanceId,
+}: AppDeps): express.Express {
   const app = express();
+  app.set("trust proxy", trustProxyHops);
 
   app.use(helmet());
   app.use(express.json());
 
+  const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
+  // Both services announce committed changes through live.publish.
+  // The public event list is cached in Redis (cache-aside, 30 s TTL). It
+  // shares the app's Redis client, so during an outage it fails fast and
+  // falls back to Postgres. Only the events service invalidates it: create,
+  // edit and cancel change the list; bookings deliberately don't.
+  const listCache = createListCache({ redis, logger, now });
+  const events = createEventsService({ db, publish: live.publish, listCache });
+  const bookings = createBookingsService({ db, publish: live.publish });
+
   const v1 = express.Router();
-  v1.use(healthRouter({ logger, db, redis }));
+  v1.use(healthRouter({ logger, db, redis, instanceId }));
+  // Rate limits share the app's clock, so tests can move to the next window.
+  const limits = { redis, logger, now };
+  v1.use(authRouter(auth, limits));
+  v1.use(eventsRouter({ events, auth, now, limits, live }));
+  v1.use(bookingsRouter({ bookings, auth, limits }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.
   v1.use(() => {
     throw new AppError(404, "NOT_FOUND", "Route not found");

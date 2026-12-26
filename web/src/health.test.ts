@@ -19,10 +19,10 @@ describe("fetchHealth", () => {
     expect(calledWith).toBe("/v1/health");
   });
 
-  it("returns the database and Redis status when the API is healthy", async () => {
-    const health = await fetchHealth(respondWith(200, { db: "ok", redis: "degraded" }));
+  it("returns the database and Redis status and the instance when the API is healthy", async () => {
+    const health = await fetchHealth(respondWith(200, { db: "ok", redis: "degraded", instance: "api-2" }));
 
-    expect(health).toEqual({ status: "ok", db: "ok", redis: "degraded" });
+    expect(health).toEqual({ status: "ok", db: "ok", redis: "degraded", instance: "api-2" });
   });
 
   it("returns the API's error message for an error response", async () => {

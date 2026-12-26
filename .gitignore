@@ -11,3 +11,6 @@ Thumbs.db
 
 # Ralph loop scratch file (regenerated every run)
 ralph/context.md
+
+# Personal Claude Code settings (machine-specific permissions)
+.claude/settings.local.json

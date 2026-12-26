@@ -1,0 +1,128 @@
+import bcrypt from "bcrypt";
+import { Redis } from "ioredis";
+import pg from "pg";
+import { afterAll, beforeAll, beforeEach } from "vitest";
+import { createApp } from "../app.js";
+import { toUser, USER_COLUMNS, type User, type UserRow } from "../auth/service.js";
+import { signAccessToken } from "../auth/tokens.js";
+import { createLiveUpdates } from "../live.js";
+import { createLogger } from "../logger.js";
+import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./config.js";
+import { resetData } from "./reset.js";
+
+// Only for tests. Long enough to pass the config check (32+ characters).
+export const TEST_JWT_SECRET = "test-only-jwt-secret-not-used-anywhere-else";
+// bcrypt's minimum cost: about 1 ms per hash instead of ~60 ms at cost 10.
+export const TEST_BCRYPT_COST = 4;
+export const TEST_PASSWORD = "correct horse battery";
+
+// The shared setup for integration tests: a real app on the test database and
+// Redis database 1, with a logger that captures lines instead of printing.
+// Call it once at the top of a test file (or of a describe block). It registers
+// beforeEach (empty every table, flush Redis, clear the logs, reset the clock)
+// and afterAll (close the connections).
+//
+// Options: trustProxyHops is passed to createApp (default 0). appRedis gives
+// the app a different Redis client than the one used for resets, e.g.
+// unavailableRedis() to test behaviour during a Redis outage. poolMax sets
+// the size of the app's connection pool (pg's default is 10), e.g. 20 for a
+// concurrency test, so that many transactions really overlap in Postgres.
+// heartbeatMs is the SSE heartbeat interval (default 25 s).
+//
+// Live updates (issue 018) are real: the app publishes through its Redis
+// client and listens on a subscriber connection of its own, so two test
+// apps in one file behave like two API instances sharing one Redis.
+export function useTestApp(
+  options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number; heartbeatMs?: number } = {},
+) {
+  const db = new pg.Pool({ connectionString: TEST_DATABASE_URL, max: options.poolMax });
+  const redis = new Redis(TEST_REDIS_URL);
+  const subscriber = new Redis(TEST_REDIS_URL);
+  const logs: string[] = [];
+  const logger = createLogger({ write: (line) => logs.push(line) });
+
+  // The app's clock. Tests can move it with setNow to check expiry without
+  // waiting; it goes back to the real time before each test.
+  let fixedNow: Date | null = null;
+  const now = () => fixedNow ?? new Date();
+
+  const live = createLiveUpdates({
+    publisher: options.appRedis ?? redis,
+    subscriber,
+    logger,
+    heartbeatMs: options.heartbeatMs,
+  });
+
+  const app = createApp({
+    logger,
+    db,
+    redis: options.appRedis ?? redis,
+    live,
+    jwtSecret: TEST_JWT_SECRET,
+    bcryptCost: TEST_BCRYPT_COST,
+    now,
+    trustProxyHops: options.trustProxyHops,
+    instanceId: "test",
+  });
+
+  // Subscribed before the first test, so no published update is missed.
+  // (FLUSHDB in the resets doesn't touch pub/sub subscriptions.)
+  beforeAll(() => live.ready);
+
+  beforeEach(async () => {
+    logs.length = 0;
+    fixedNow = null;
+    await resetData(db, redis);
+  });
+
+  afterAll(async () => {
+    await live.close();
+    subscriber.disconnect();
+    await db.end();
+    redis.disconnect();
+    options.appRedis?.disconnect();
+  });
+
+  // Hash TEST_PASSWORD once and reuse it, so creating many users is fast.
+  let defaultHash: Promise<string> | null = null;
+  let counter = 0;
+
+  // Insert a user straight into the database and sign a token for them,
+  // skipping the signup endpoint (and its bcrypt work and its 5-an-hour
+  // per-IP rate limit).
+  // Use it whenever a test needs "some logged-in user", e.g. 20 users for a
+  // concurrency test. Emails are unique per call unless you pass one.
+  async function createUser(
+    fields: { email?: string; displayName?: string; password?: string } = {},
+  ): Promise<{ user: User; accessToken: string; password: string }> {
+    // Taken before any await, so concurrent calls (Promise.all) each get
+    // their own number.
+    counter += 1;
+    const n = counter;
+    const password = fields.password ?? TEST_PASSWORD;
+    const hash =
+      fields.password === undefined
+        ? await (defaultHash ??= bcrypt.hash(TEST_PASSWORD, TEST_BCRYPT_COST))
+        : await bcrypt.hash(password, TEST_BCRYPT_COST);
+    const { rows } = await db.query<UserRow>(
+      `INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3) RETURNING ${USER_COLUMNS}`,
+      [fields.email ?? `user${n}@example.com`, hash, fields.displayName ?? `User ${n}`],
+    );
+    const row = rows[0];
+    if (!row) throw new Error("insert returned no row");
+    const accessToken = await signAccessToken(TEST_JWT_SECRET, row.id, now());
+    return { user: toUser(row), accessToken, password };
+  }
+
+  return {
+    app,
+    db,
+    redis,
+    live,
+    logs,
+    createUser,
+    setNow(date: Date | null) {
+      fixedNow = date;
+    },
+  };
+}

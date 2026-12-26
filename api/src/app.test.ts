@@ -7,16 +7,46 @@ import request from "supertest";
 import { afterAll, describe, expect, it } from "vitest";
 import { createApp } from "./app.js";
 import { createLogger } from "./logger.js";
+import { TEST_JWT_SECRET } from "./testing/app.js";
+import { noLiveUpdates } from "./testing/live.js";
 
 // These tests never touch the database or Redis: neither client connects
 // until it is used.
 const db = new pg.Pool({ connectionString: "postgres://unused@localhost:1/unused" });
 const redis = new Redis({ lazyConnect: true });
-const app = createApp({ logger: createLogger({ write: () => {} }), db, redis });
+const app = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "test" });
 
 afterAll(async () => {
   await db.end();
   redis.disconnect();
+});
+
+// req.ip is what the rate limiter will key on, so it must be the client's
+// address, not the proxy's, and must not be spoofable.
+describe("client IP behind proxies (TRUST_PROXY_HOPS)", () => {
+  function appWithIpRoute(trustProxyHops?: number) {
+    const ipApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, trustProxyHops, instanceId: "test" });
+    ipApp.get("/ip", (req, res) => {
+      res.json({ ip: req.ip });
+    });
+    return ipApp;
+  }
+
+  it("ignores X-Forwarded-For by default, so a client can't fake its IP", async () => {
+    const res = await request(appWithIpRoute()).get("/ip").set("X-Forwarded-For", "203.0.113.9");
+
+    expect(res.body.ip).not.toBe("203.0.113.9");
+  });
+
+  it("with 1 hop (Render), uses the address the proxy appended, not one the client sent", async () => {
+    // The client sent "6.6.6.6" itself; Render's proxy appended the real
+    // address it saw, "203.0.113.9".
+    const res = await request(appWithIpRoute(1))
+      .get("/ip")
+      .set("X-Forwarded-For", "6.6.6.6, 203.0.113.9");
+
+    expect(res.body.ip).toBe("203.0.113.9");
+  });
 });
 
 describe("app", () => {
@@ -55,7 +85,7 @@ describe("serving the web app (SPA fallback)", () => {
   mkdirSync(join(webDistDir, "assets"));
   writeFileSync(join(webDistDir, "assets", "app.js"), "console.log('app')");
 
-  const webApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, webDistDir });
+  const webApp = createApp({ logger: createLogger({ write: () => {} }), db, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, webDistDir, instanceId: "test" });
 
   afterAll(() => {
     rmSync(webDistDir, { recursive: true, force: true });

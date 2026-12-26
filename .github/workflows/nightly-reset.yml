@@ -1,0 +1,50 @@
+name: Nightly demo reset
+
+# Every night: empty the production data tables and seed the demo data again,
+# so spam and test data on the public demo never live longer than a day
+# (docs/design.md "Public demo without moderation").
+#
+# Cron in GitHub Actions is always UTC, runs only from the default branch
+# (main), and isn't exact: a busy night can start it some minutes late.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  # A "Run workflow" button in the Actions tab, to reset by hand.
+  workflow_dispatch:
+
+# Read the code; nothing else.
+permissions:
+  contents: read
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The same group as the deploy job in ci.yml: a reset never runs while a
+    # deploy (and its migrations) is running, and a deploy waits for a reset.
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      # Migrations first: the reset needs every table, and the seed writes
+      # columns the latest migrations may have added. Already-applied files
+      # are skipped, so this is a no-op on most nights.
+      - name: Migrate the production database (Neon)
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: npm run migrate -w api
+
+      # Truncate every data table and seed, in one transaction. The secret is
+      # passed through env and never echoed (GitHub masks it in logs anyway).
+      - name: Reset the demo data
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: npm run reset-demo -w api
