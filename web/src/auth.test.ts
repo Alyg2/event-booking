@@ -87,13 +87,23 @@ describe("logOut", () => {
     expect(getAccessToken()).toBeNull();
   });
 
-  it("forgets the token even if the API can't be reached", async () => {
+  it("forgets the token even if the API can't be reached, and reports the failure", async () => {
     setAccessToken("t");
     const fetchFn: typeof fetch = async () => {
       throw new TypeError("Failed to fetch");
     };
 
-    await logOut(fetchFn);
+    const result = await logOut(fetchFn);
+
+    expect(getAccessToken()).toBeNull();
+    // The cookie is still there, so the page must be able to say so.
+    expect(result.ok).toBe(false);
+  });
+
+  it("forgets the token at once, without waiting for a slow server", () => {
+    setAccessToken("t");
+
+    void logOut(() => new Promise<Response>(() => {})); // never answers
 
     expect(getAccessToken()).toBeNull();
   });

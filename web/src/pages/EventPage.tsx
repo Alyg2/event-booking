@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { User } from "../auth";
-import { bookingAction, cancelBooking, createBooker, getMyBooking, type Booking } from "../bookings";
+import { bookingAction, bookingClosedReason, cancelBooking, createBooker, getMyBooking, type Booking } from "../bookings";
 import { formatEventTime, type PublicEvent } from "../events";
 import { watchEvent } from "../live";
 import { Link } from "../Link";
+import { titled } from "../router";
 import { DateBadge, SeatsBar } from "./HomePage";
 import { NotFoundPage } from "./NotFoundPage";
 
@@ -78,6 +79,12 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
     };
   }, [id, userId]);
 
+  // The event's own name in the browser tab, once we know it.
+  const title = state.kind === "loaded" ? state.event.title : null;
+  useEffect(() => {
+    if (title !== null) document.title = titled(title);
+  }, [title]);
+
   if (state.kind === "loading") return <p className="loading">Loading…</p>;
   if (state.kind === "notFound") return <NotFoundPage title="Event not found" />;
   if (state.kind === "error") return <p role="alert">Could not load the event: {state.message}</p>;
@@ -122,6 +129,7 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
   }
 
   const action = bookingAction(event, myBooking, user !== null);
+  const closedReason = action === "cancel" ? null : bookingClosedReason(event);
   const busy = bookingState.kind === "booking" || bookingState.kind === "cancelling";
 
   return (
@@ -155,6 +163,7 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
         </div>
 
         <section className="booking">
+          {closedReason && <p className="booking-closed">{closedReason}</p>}
           {bookingState.kind === "done" && <p role="status">{bookingState.message}</p>}
           {action === "cancel" && myBooking && (
             <>

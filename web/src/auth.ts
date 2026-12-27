@@ -36,9 +36,12 @@ export async function restoreSession(fetchFn?: typeof fetch): Promise<User | nul
   return me.ok ? me.data : null;
 }
 
-// The server revokes the refresh token and clears the cookie. Forget the
-// access token whatever happens: the user asked to be logged out here.
-export async function logOut(fetchFn?: typeof fetch): Promise<void> {
-  await apiRequest("/v1/auth/logout", { method: "POST", fetchFn });
+// Forget the access token first, whatever happens next: the user asked to be
+// logged out here. Then the server revokes the refresh token and clears the
+// cookie. If that fails (ok: false) the HttpOnly cookie is still there and
+// page JavaScript can't delete it, so a reload would log the user back in:
+// the caller must say so.
+export function logOut(fetchFn?: typeof fetch): Promise<ApiResult<unknown>> {
   setAccessToken(null);
+  return apiRequest("/v1/auth/logout", { method: "POST", fetchFn });
 }

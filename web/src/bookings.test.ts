@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   bookEvent,
   bookingAction,
+  bookingClosedReason,
   cancelBooking,
   createBooker,
   getMyBooking,
@@ -242,6 +243,24 @@ describe("listMyBookings", () => {
 
     expect(urls).toEqual(["/v1/me/bookings?when=upcoming", "/v1/me/bookings?when=past&cursor=a%2Bb%2Fc%3D"]);
     expect(result).toEqual({ ok: true, status: 200, data: { data: [myBooking], nextCursor: null } });
+  });
+});
+
+describe("bookingClosedReason", () => {
+  it("is null while the event can be booked", () => {
+    expect(bookingClosedReason(event, now)).toBeNull();
+  });
+
+  it("explains why there is no Book button", () => {
+    expect(bookingClosedReason({ ...event, seatsLeft: 0 }, now)).toMatch(/full/);
+    expect(bookingClosedReason({ ...event, startsAt: now.toISOString() }, now)).toMatch(/already started/);
+    expect(bookingClosedReason({ ...event, status: "cancelled" }, now)).toMatch(/cancelled/);
+  });
+
+  it("gives the most final reason first", () => {
+    const over = { ...event, seatsLeft: 0, startsAt: "2029-01-01T00:00:00Z" };
+    expect(bookingClosedReason(over, now)).toMatch(/already started/);
+    expect(bookingClosedReason({ ...over, status: "cancelled" }, now)).toMatch(/cancelled/);
   });
 });
 

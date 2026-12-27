@@ -48,6 +48,24 @@ export function matchRoute(path: string): Route {
   return { name: "notFound" };
 }
 
+const PAGE_NAMES: Record<Route["name"], string | null> = {
+  home: null,
+  login: "Log in",
+  event: "Event", // the event page replaces it with the event's own title
+  myEvents: "My events",
+  myBookings: "My bookings",
+  notFound: "Page not found",
+};
+
+// The text of the browser tab.
+export function pageTitle(route: Route): string {
+  return titled(PAGE_NAMES[route.name]);
+}
+
+export function titled(name: string | null): string {
+  return name === null ? "Event booking" : `${name} · Event booking`;
+}
+
 // A click the app should handle itself. Ctrl/Cmd/Shift/Alt-click and the
 // middle button mean "new tab", "new window" or "download": leave those to
 // the browser, which is why links are real <a href> elements.
@@ -71,6 +89,9 @@ const NAVIGATE_EVENT = "app:navigate";
 export function navigate(path: string): void {
   if (path === window.location.pathname) return;
   window.history.pushState(null, "", path);
+  // A new page starts at the top, as after a normal page load. (Back and
+  // forward don't come through here: the browser restores their position.)
+  window.scrollTo(0, 0);
   window.dispatchEvent(new Event(NAVIGATE_EVENT));
 }
 
