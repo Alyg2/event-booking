@@ -25,20 +25,20 @@ describe("fetchHealth", () => {
     expect(health).toEqual({ status: "ok", db: "ok", redis: "degraded", instance: "api-2" });
   });
 
-  it("returns the API's error message for an error response", async () => {
+  it("says something friendly for an error response", async () => {
     const health = await fetchHealth(
       respondWith(503, { error: { code: "DATABASE_UNAVAILABLE", message: "Database is unavailable" } }),
     );
 
-    expect(health).toEqual({ status: "error", message: "Database is unavailable" });
+    expect(health).toEqual({ status: "error", message: "Something went wrong on our side. Please try again in a moment." });
   });
 
-  it("falls back to the HTTP status when an error response isn't in our format", async () => {
+  it("does the same when an error response isn't in our format", async () => {
     const fetchFn: typeof fetch = async () => new Response("Bad Gateway", { status: 502 });
 
     const health = await fetchHealth(fetchFn);
 
-    expect(health).toEqual({ status: "error", message: "The API responded with HTTP 502" });
+    expect(health).toEqual({ status: "error", message: "Something went wrong on our side. Please try again in a moment." });
   });
 
   it("reports the API as unreachable when the request itself fails", async () => {
@@ -48,6 +48,6 @@ describe("fetchHealth", () => {
 
     const health = await fetchHealth(fetchFn);
 
-    expect(health).toEqual({ status: "error", message: "Cannot reach the API" });
+    expect(health).toEqual({ status: "error", message: "We can't reach the server. Check your connection and try again." });
   });
 });

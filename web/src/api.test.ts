@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { apiRequest, getAccessToken, rateLimitMessage, refreshAccessToken, setAccessToken } from "./api";
+import { apiRequest, getAccessToken, onSessionEnded, rateLimitMessage, refreshAccessToken, setAccessToken } from "./api";
 
 type Call = { url: string; init: RequestInit | undefined };
 
@@ -69,7 +69,7 @@ describe("apiRequest", () => {
       ok: false,
       status: 502,
       code: "HTTP_ERROR",
-      message: "The API responded with HTTP 502",
+      message: "Something went wrong on our side. Please try again in a moment.",
     });
   });
 
@@ -82,7 +82,7 @@ describe("apiRequest", () => {
       ok: false,
       status: 0,
       code: "NETWORK_ERROR",
-      message: "Cannot reach the API",
+      message: "We can't reach the server. Check your connection and try again.",
     });
   });
 
@@ -151,6 +151,16 @@ describe("refreshAccessToken", () => {
 
     expect(await refreshAccessToken(fetchFn)).toBe(false);
     expect(getAccessToken()).toBe("old-token");
+  });
+
+  it("keeps the access token when the server is busy or broken: only a 401 ends the session", async () => {
+    for (const status of [429, 503]) {
+      setAccessToken("old-token");
+      const { fetchFn } = fakeFetch(status, { error: { code: "X", message: "x" } });
+
+      expect(await refreshAccessToken(fetchFn), String(status)).toBe(false);
+      expect(getAccessToken(), String(status)).toBe("old-token");
+    }
   });
 
   it("is single-flight: callers during a refresh share it instead of starting another", async () => {
@@ -227,7 +237,7 @@ describe("apiRequest on a 401", () => {
 
     const result = await apiRequest("/v1/me", { fetchFn });
 
-    expect(result).toMatchObject({ ok: false, status: 401, code: "UNAUTHENTICATED", message: "Expired" });
+    expect(result).toMatchObject({ ok: false, status: 401, code: "UNAUTHENTICATED" });
     expect(urls()).toEqual(["/v1/me", "/v1/auth/refresh"]);
     expect(getAccessToken()).toBeNull();
   });
@@ -250,6 +260,40 @@ describe("apiRequest on a 401", () => {
     await apiRequest("/v1/auth/login", { method: "POST", body: {}, fetchFn });
 
     expect(urls()).toEqual(["/v1/me", "/v1/auth/login"]);
+  });
+});
+
+describe("onSessionEnded", () => {
+  it("fires when a request finds out that the session is over", async () => {
+    let ended = 0;
+    const stop = onSessionEnded(() => (ended += 1));
+    setAccessToken("expired-token");
+
+    await apiRequest("/v1/me", { fetchFn: fakeApi({ refreshStatus: 401 }).fetchFn });
+    expect(ended).toBe(1);
+
+    stop();
+    setAccessToken("expired-token");
+    await apiRequest("/v1/me", { fetchFn: fakeApi({ refreshStatus: 401 }).fetchFn });
+    expect(ended).toBe(1);
+  });
+
+  it("stays quiet for a visitor, a successful refresh, and a request that was out during log out", async () => {
+    let ended = 0;
+    const stop = onSessionEnded(() => (ended += 1));
+
+    await apiRequest("/v1/me", { fetchFn: fakeApi().fetchFn }); // no token sent
+    setAccessToken("expired-token");
+    await apiRequest("/v1/me", { fetchFn: fakeApi().fetchFn }); // refreshed
+    setAccessToken("t");
+    const loggedOutMeanwhile: typeof fetch = async () => {
+      setAccessToken(null);
+      return new Response("{}", { status: 401 });
+    };
+    await apiRequest("/v1/me", { fetchFn: loggedOutMeanwhile });
+
+    expect(ended).toBe(0);
+    stop();
   });
 });
 

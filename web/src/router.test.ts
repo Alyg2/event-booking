@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isPlainLeftClick, matchPath, matchRoute } from "./router";
+import { isPlainLeftClick, matchPath, matchRoute, pageTitle } from "./router";
 
 describe("matchPath", () => {
   it("matches a fixed path exactly", () => {
@@ -47,6 +47,14 @@ describe("matchRoute", () => {
 
   it("falls back to not found", () => {
     expect(matchRoute("/nope")).toEqual({ name: "notFound" });
+  });
+});
+
+describe("pageTitle", () => {
+  it("names the page first, so browser tabs can be told apart", () => {
+    expect(pageTitle({ name: "home" })).toBe("Event booking");
+    expect(pageTitle({ name: "myBookings" })).toBe("My bookings · Event booking");
+    expect(pageTitle({ name: "notFound" })).toBe("Page not found · Event booking");
   });
 });
 

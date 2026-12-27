@@ -76,6 +76,15 @@ export function bookingAction(
   return loggedIn ? "book" : "login";
 }
 
+// Why there is no Book button, for the event page, or null when the event
+// can be booked. The exact opposite of isBookable, in words.
+export function bookingClosedReason(event: PublicEvent, now: Date = new Date()): string | null {
+  if (event.status === "cancelled") return "This event has been cancelled by the organizer.";
+  if (new Date(event.startsAt) <= now) return "This event has already started, so booking is closed.";
+  if (event.seatsLeft <= 0) return "This event is full. If someone cancels, you can book their seat here.";
+  return null;
+}
+
 // Cancel one of my bookings. Safe to repeat: the server answers 200 with
 // the cancelled booking again and frees the seat only once.
 export function cancelBooking(bookingId: number, fetchFn?: typeof fetch): Promise<ApiResult<Booking>> {

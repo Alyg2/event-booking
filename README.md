@@ -451,7 +451,9 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 
 `user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
 8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
-8 characters to 72 bytes (bcrypt's limit); display names 1 to 50
+8 characters to 72 bytes (bcrypt's limit) and not one of the most common
+passwords (`api/src/auth/common-passwords.ts`, following NIST SP 800-63B: a
+blocklist instead of composition rules); display names 1 to 50
 characters. Access tokens are HS256 JWTs that expire after 15 minutes; the
 web app keeps them in memory only.
 

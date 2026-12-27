@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { onSessionEnded } from "./api";
 import { logOut, restoreSession, type User } from "./auth";
 import { Link, usePath } from "./Link";
 import { EventPage } from "./pages/EventPage";
@@ -7,7 +8,7 @@ import { LoginPage } from "./pages/LoginPage";
 import { MyBookingsPage } from "./pages/MyBookingsPage";
 import { MyEventsPage } from "./pages/MyEventsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
-import { matchRoute, navigate } from "./router";
+import { matchRoute, navigate, pageTitle } from "./router";
 
 export function App() {
   // Who is logged in. Held in memory only, like the access token.
@@ -15,7 +16,27 @@ export function App() {
   // false until the first restoreSession answers, so the header doesn't flash
   // "Log in" for someone who is actually still logged in.
   const [sessionChecked, setSessionChecked] = useState(false);
-  const route = matchRoute(usePath());
+  // Something about the session the user must know, on whatever page they are.
+  const [notice, setNotice] = useState<"sessionEnded" | "logOutFailed" | null>(null);
+  const path = usePath();
+  const route = matchRoute(path);
+  // The last page before /login, to go back to after logging in: whoever
+  // clicked "Log in to book a seat" wants that event, not the home page.
+  const returnTo = useRef("/");
+
+  useEffect(() => {
+    document.title = pageTitle(route);
+    if (route.name !== "login" && route.name !== "notFound") returnTo.current = path;
+  }, [path]);
+
+  useEffect(
+    () =>
+      onSessionEnded(() => {
+        setUser(null);
+        setNotice("sessionEnded");
+      }),
+    [],
+  );
 
   // On page load, swap the refresh cookie for a new access token. (In
   // development StrictMode runs this twice; single-flight refresh makes that
@@ -34,13 +55,18 @@ export function App() {
 
   function handleLoggedIn(loggedIn: User) {
     setUser(loggedIn);
-    navigate("/");
+    setNotice(null);
+    navigate(returnTo.current);
   }
 
   async function handleLogOut() {
-    await logOut();
-    setUser(null);
+    // Go home first, then tell the server. Waiting for the answer left the
+    // user on the old page, with no feedback, whenever it was slow to come.
     navigate("/");
+    setUser(null);
+    setNotice(null);
+    const result = await logOut();
+    if (!result.ok) setNotice("logOutFailed");
   }
 
   return (
@@ -70,7 +96,7 @@ export function App() {
               </>
             ) : (
               sessionChecked && (
-                <Link to="/login" className="nav-link" current={route.name === "login"}>
+                <Link to="/login" className="nav-link nav-cta" current={route.name === "login"}>
                   Log in
                 </Link>
               )
@@ -79,8 +105,23 @@ export function App() {
         </div>
       </header>
       <main>
+        {notice === "sessionEnded" && (
+          <div role="alert" className="notice">
+            <p>
+              Your session has ended. Please <Link to="/login">log in</Link> again.
+            </p>
+          </div>
+        )}
+        {notice === "logOutFailed" && (
+          <div role="alert" className="notice">
+            <p>We couldn't reach the server to finish logging you out. Reloading this page may log you back in.</p>
+            <button type="button" onClick={() => void handleLogOut()}>
+              Try again
+            </button>
+          </div>
+        )}
         {route.name === "home" && <HomePage />}
-        {route.name === "login" && <LoginPage onLoggedIn={handleLoggedIn} />}
+        {route.name === "login" && <LoginPage user={user} sessionChecked={sessionChecked} onLoggedIn={handleLoggedIn} />}
         {route.name === "event" && <EventPage id={route.id} user={user} />}
         {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}
         {route.name === "myBookings" && <MyBookingsPage user={user} sessionChecked={sessionChecked} />}

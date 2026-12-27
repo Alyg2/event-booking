@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isCommonPassword } from "./common-passwords.js";
 
 // bcrypt only looks at the first 72 bytes of a password and silently ignores
 // the rest. We reject longer passwords instead of letting two different
@@ -6,21 +7,28 @@ import { z } from "zod";
 // Bytes, not characters: "é" is 2 bytes in UTF-8 and "😀" is 4.
 const BCRYPT_MAX_BYTES = 72;
 const fitsBcrypt = (value: string) => Buffer.byteLength(value, "utf8") <= BCRYPT_MAX_BYTES;
-const tooLong = `Must be at most ${BCRYPT_MAX_BYTES} bytes`;
+const tooLong = `Must be at most ${BCRYPT_MAX_BYTES} characters (accented letters and emoji count as more than one)`;
+const tooCommon =
+  "Must be less common: this one is on the lists attackers try first. Try a few unrelated words";
+const emailTooLong = "Must be at most 254 characters";
 
 // Trim and lowercase first, then check the format.
 const normalisedEmail = z.string().trim().toLowerCase();
 
 export const signupSchema = z.object({
-  email: normalisedEmail.pipe(z.email("Invalid email address").max(254)),
-  password: z.string().min(8, "Must be at least 8 characters").refine(fitsBcrypt, tooLong),
+  email: normalisedEmail.pipe(z.email("Must be a valid address, like name@example.com").max(254, emailTooLong)),
+  password: z
+    .string()
+    .min(8, "Must be at least 8 characters")
+    .refine(fitsBcrypt, tooLong)
+    .refine((value) => !isCommonPassword(value), tooCommon),
   displayName: z.string().trim().min(1, "Required").max(50, "Must be at most 50 characters"),
 });
 
 // No email format check on login: a malformed email just fails like any
 // unknown email, with the one generic INVALID_CREDENTIALS.
 export const loginSchema = z.object({
-  email: normalisedEmail.min(1, "Required").max(254),
+  email: normalisedEmail.min(1, "Required").max(254, emailTooLong),
   password: z.string().min(1, "Required").refine(fitsBcrypt, tooLong),
 });
 

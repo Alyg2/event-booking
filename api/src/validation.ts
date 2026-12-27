@@ -7,7 +7,7 @@ import { AppError } from "./errors.js";
 // req.query is read-only and the parsed value is what the handler needs.
 //
 // The message names the fields and what's wrong, e.g.
-// "email: Invalid email address; password: Too small", and never includes
+// "title: Required; totalSeats: Must be at least 1", and never includes
 // the submitted values (one of them could be a password).
 export function parse<Schema extends z.ZodType>(schema: Schema, input: unknown): z.infer<Schema> {
   const result = schema.safeParse(input);

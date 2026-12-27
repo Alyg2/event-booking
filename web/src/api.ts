@@ -1,3 +1,5 @@
+import { CANNOT_REACH_SERVER, friendlyMessage } from "./messages";
+
 // The one way the web app talks to the API. It sends JSON, attaches the
 // access token, and turns every outcome into a value instead of throwing.
 
@@ -39,6 +41,17 @@ function apiError(body: unknown): { code: string; message: string } | undefined 
   return typeof code === "string" && typeof message === "string" ? { code, message } : undefined;
 }
 
+// Who wants to know that the session is over (App: it then shows the
+// visitor as logged out). Returns a function that stops listening.
+const sessionEndedListeners = new Set<() => void>();
+
+export function onSessionEnded(listener: () => void): () => void {
+  sessionEndedListeners.add(listener);
+  return () => {
+    sessionEndedListeners.delete(listener);
+  };
+}
+
 // The refresh currently in progress, if any. Shared, so that when several
 // requests get a 401 at once (e.g. the page loads three things just after
 // the access token expired) they all wait for one refresh instead of each
@@ -55,9 +68,14 @@ export function refreshAccessToken(fetchFn: typeof fetch = fetch): Promise<boole
       const body: unknown = await res.json().catch(() => undefined);
       const token =
         res.ok && typeof body === "object" && body !== null && "accessToken" in body ? body.accessToken : null;
-      // Refused: the session is over (logged out, expired or revoked).
-      accessToken = typeof token === "string" ? token : null;
-      return accessToken !== null;
+      if (typeof token === "string") {
+        accessToken = token;
+        return true;
+      }
+      // Refused: the session is over (logged out, expired or revoked). Any
+      // other failure (429, 5xx) says nothing about it: keep what we have.
+      if (res.status === 401) accessToken = null;
+      return false;
     } catch {
       // Network trouble says nothing about the session: keep what we have.
       return false;
@@ -117,16 +135,21 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   if (res?.status === 401 && sentToken !== null && !path.startsWith("/v1/auth/")) {
     // If the token changed while this request was out, someone else already
     // refreshed: just retry with the new one.
-    const haveNewToken = accessToken !== sentToken ? accessToken !== null : await refreshAccessToken(fetchFn);
+    const changedMeanwhile = accessToken !== sentToken;
+    const haveNewToken = changedMeanwhile ? accessToken !== null : await refreshAccessToken(fetchFn);
     if (haveNewToken) res = await send(path, method, body, headers, fetchFn);
+    // The refresh was refused. (Changed meanwhile to null = the user logged
+    // out on purpose: nothing to announce.)
+    else if (!changedMeanwhile && accessToken === null) for (const listener of sessionEndedListeners) listener();
   }
 
-  if (!res) return { ok: false, status: 0, code: "NETWORK_ERROR", message: "Cannot reach the API" };
+  if (!res) return { ok: false, status: 0, code: "NETWORK_ERROR", message: CANNOT_REACH_SERVER };
 
   const parsed: unknown = res.status === 204 ? undefined : await res.json().catch(() => undefined);
   if (res.ok) return { ok: true, status: res.status, data: parsed as T };
 
-  const error = apiError(parsed) ?? { code: "HTTP_ERROR", message: `The API responded with HTTP ${res.status}` };
+  const error = apiError(parsed) ?? { code: "HTTP_ERROR", message: "" };
+  error.message = friendlyMessage(error.code, error.message);
   // The API's own text is "try again later"; the header says exactly when.
   // Done here, so every screen (Book button, create-event form, login)
   // shows the wait without its own code.
