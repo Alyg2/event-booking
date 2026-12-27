@@ -40,6 +40,10 @@ describe("matchRoute", () => {
     expect(matchRoute("/my-events")).toEqual({ name: "myEvents" });
   });
 
+  it("knows the edit screen", () => {
+    expect(matchRoute("/events/42/edit")).toEqual({ name: "editEvent", id: "42" });
+  });
+
   it("knows My bookings", () => {
     expect(matchRoute("/my-bookings")).toEqual({ name: "myBookings" });
     expect(matchRoute("/my-bookings/")).toEqual({ name: "myBookings" });

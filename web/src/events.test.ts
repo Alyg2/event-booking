@@ -3,6 +3,9 @@ import {
   appendPage,
   cancelEvent,
   createEvent,
+  editEvent,
+  editedFields,
+  eventFormValues,
   formatEventTime,
   getEvent,
   listEvents,
@@ -11,6 +14,57 @@ import {
   replaceEvent,
   type PublicEvent,
 } from "./events";
+
+describe("editing an event", () => {
+  // Built from local parts, so the test passes in any timezone. The seconds
+  // can't be shown by the form.
+  const startsAt = new Date(2027, 0, 5, 9, 7, 42).toISOString();
+  const stored = { title: "Gig", description: "Loud", location: "Hall", startsAt, totalSeats: 10 };
+  const values = eventFormValues(stored);
+
+  it("fills the form with the event, the time in the viewer's timezone", () => {
+    expect(values).toEqual({
+      title: "Gig",
+      description: "Loud",
+      location: "Hall",
+      startsAt: "2027-01-05T09:07",
+      totalSeats: "10",
+    });
+  });
+
+  it("sends only the fields that changed", () => {
+    expect(editedFields(values, { ...values, location: "Park", totalSeats: "12" })).toEqual({
+      location: "Park",
+      totalSeats: 12,
+    });
+    expect(editedFields(values, { ...values, startsAt: "2027-01-05T10:00" })).toEqual({
+      startsAt: new Date(2027, 0, 5, 10, 0).toISOString(),
+    });
+  });
+
+  it("leaves an untouched start time alone, so attendees aren't told it was updated", () => {
+    expect(editedFields(values, { ...values, title: "Big gig" })).toEqual({ title: "Big gig" });
+    expect(editedFields(values, values)).toEqual({});
+  });
+
+  it("can clear the description", () => {
+    expect(editedFields(values, { ...values, description: "" })).toEqual({ description: "" });
+  });
+
+  it("PATCHes /v1/events/:id with the changes", async () => {
+    const calls: { url: string; init: RequestInit | undefined }[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), init });
+      return new Response("{}", { status: 200 });
+    };
+
+    await editEvent(7, { title: "Big gig" }, fetchFn);
+
+    expect(calls[0]?.url).toBe("/v1/events/7");
+    expect(calls[0]?.init?.method).toBe("PATCH");
+    expect(calls[0]?.init?.body).toBe('{"title":"Big gig"}');
+  });
+});
 
 describe("localInputToIso", () => {
   it("reads a datetime-local value as the viewer's local time and returns a UTC instant", () => {

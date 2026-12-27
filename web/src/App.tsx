@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { onSessionEnded } from "./api";
 import { logOut, restoreSession, type User } from "./auth";
+import { fetchHealth, systemStatus, type Health } from "./health";
 import { Link, usePath } from "./Link";
+import { EditEventPage } from "./pages/EditEventPage";
 import { EventPage } from "./pages/EventPage";
 import { HomePage } from "./pages/HomePage";
 import { LoginPage } from "./pages/LoginPage";
@@ -123,10 +125,34 @@ export function App() {
         {route.name === "home" && <HomePage />}
         {route.name === "login" && <LoginPage user={user} sessionChecked={sessionChecked} onLoggedIn={handleLoggedIn} />}
         {route.name === "event" && <EventPage id={route.id} user={user} />}
+        {route.name === "editEvent" && <EditEventPage id={route.id} user={user} sessionChecked={sessionChecked} />}
         {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}
         {route.name === "myBookings" && <MyBookingsPage user={user} sessionChecked={sessionChecked} />}
         {route.name === "notFound" && <NotFoundPage />}
       </main>
+      <SiteFooter />
     </>
+  );
+}
+
+// Asks GET /v1/health once per page load: the quick "is the deploy alive?"
+// signal. Hover it for the details, e.g. which server answered.
+function SiteFooter() {
+  const [health, setHealth] = useState<Health | null>(null);
+
+  useEffect(() => {
+    void fetchHealth().then(setHealth);
+  }, []);
+
+  const status = health && systemStatus(health);
+  return (
+    <footer className="site-footer">
+      {status && (
+        <p title={status.details}>
+          <span className={`status-dot status-dot-${status.level}`} aria-hidden="true" />
+          {status.text}
+        </p>
+      )}
+    </footer>
   );
 }
