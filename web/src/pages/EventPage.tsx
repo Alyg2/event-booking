@@ -4,6 +4,7 @@ import { bookingAction, cancelBooking, createBooker, getMyBooking, type Booking 
 import { formatEventTime, type PublicEvent } from "../events";
 import { watchEvent } from "../live";
 import { Link } from "../Link";
+import { DateBadge, SeatsBar } from "./HomePage";
 import { NotFoundPage } from "./NotFoundPage";
 
 type State =
@@ -77,7 +78,7 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
     };
   }, [id, userId]);
 
-  if (state.kind === "loading") return <p className="muted">Loading…</p>;
+  if (state.kind === "loading") return <p className="loading">Loading…</p>;
   if (state.kind === "notFound") return <NotFoundPage title="Event not found" />;
   if (state.kind === "error") return <p role="alert">Could not load the event: {state.message}</p>;
 
@@ -124,54 +125,67 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
   const busy = bookingState.kind === "booking" || bookingState.kind === "cancelling";
 
   return (
-    <article className="event">
-      <h2>
-        {event.title} {event.status === "cancelled" && <span className="badge badge-cancelled">Cancelled</span>}
-      </h2>
-      <dl>
-        <dt>When</dt>
-        {/* startsAt is UTC; this shows it in the viewer's own timezone. */}
-        <dd>
-          <time dateTime={event.startsAt}>{formatEventTime(event.startsAt)}</time>
-        </dd>
-        <dt>Where</dt>
-        <dd>{event.location}</dd>
-        <dt>Seats left</dt>
-        <dd>
-          {event.seatsLeft} of {event.totalSeats}
-        </dd>
-        <dt>Organizer</dt>
-        <dd>{event.organizer.displayName}</dd>
-      </dl>
-      {/* Plain text: React escapes it, so a description can't inject HTML. */}
-      {event.description && <p className="event-description">{event.description}</p>}
+    <article>
+      <div className="event-header">
+        <DateBadge startsAt={event.startsAt} />
+        <h1>
+          {event.title} {event.status === "cancelled" && <span className="badge badge-cancelled">Cancelled</span>}
+        </h1>
+      </div>
+      <div className="event-layout">
+        <div className="event-details">
+          <dl>
+            <dt>When</dt>
+            {/* startsAt is UTC; this shows it in the viewer's own timezone. */}
+            <dd>
+              <time dateTime={event.startsAt}>{formatEventTime(event.startsAt)}</time>
+            </dd>
+            <dt>Where</dt>
+            <dd>{event.location}</dd>
+            <dt>Seats left</dt>
+            <dd>
+              {event.seatsLeft} of {event.totalSeats}
+              <SeatsBar seatsLeft={event.seatsLeft} totalSeats={event.totalSeats} />
+            </dd>
+            <dt>Organizer</dt>
+            <dd>{event.organizer.displayName}</dd>
+          </dl>
+          {/* Plain text: React escapes it, so a description can't inject HTML. */}
+          {event.description && <p className="event-description">{event.description}</p>}
+        </div>
 
-      <section className="booking">
-        {bookingState.kind === "done" && <p role="status">{bookingState.message}</p>}
-        {action === "cancel" && myBooking && (
-          <>
-            <p className="muted">You have a seat for this event.</p>
-            <button type="button" onClick={() => void handleCancel(myBooking)} disabled={busy}>
-              {bookingState.kind === "cancelling" ? "Cancelling…" : "Cancel booking"}
-            </button>
-          </>
-        )}
-        {action === "book" && (
-          <>
-            {/* Consent before booking: the attendee list shows these. */}
-            <p className="muted">The organizer will see your name and email.</p>
-            <button type="button" onClick={() => void handleBook()} disabled={busy}>
-              {bookingState.kind === "booking" ? "Booking…" : "Book a seat"}
-            </button>
-          </>
-        )}
-        {action === "login" && (
-          <p className="muted">
-            <Link to="/login">Log in</Link> to book a seat.
-          </p>
-        )}
-        {bookingState.kind === "failed" && <p role="alert">{bookingState.message}</p>}
-      </section>
+        <section className="booking">
+          {bookingState.kind === "done" && <p role="status">{bookingState.message}</p>}
+          {action === "cancel" && myBooking && (
+            <>
+              <p className="muted">You have a seat for this event.</p>
+              <button
+                type="button"
+                className="button-danger"
+                onClick={() => void handleCancel(myBooking)}
+                disabled={busy}
+              >
+                {bookingState.kind === "cancelling" ? "Cancelling…" : "Cancel booking"}
+              </button>
+            </>
+          )}
+          {action === "book" && (
+            <>
+              {/* Consent before booking: the attendee list shows these. */}
+              <p className="muted">The organizer will see your name and email.</p>
+              <button type="button" className="button-primary" onClick={() => void handleBook()} disabled={busy}>
+                {bookingState.kind === "booking" ? "Booking…" : "Book a seat"}
+              </button>
+            </>
+          )}
+          {action === "login" && (
+            <p className="muted">
+              <Link to="/login">Log in</Link> to book a seat.
+            </p>
+          )}
+          {bookingState.kind === "failed" && <p role="alert">{bookingState.message}</p>}
+        </section>
+      </div>
     </article>
   );
 }

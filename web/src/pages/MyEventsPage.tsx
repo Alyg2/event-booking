@@ -13,6 +13,7 @@ import {
 } from "../events";
 import { Link } from "../Link";
 import { navigate } from "../router";
+import { DateBadge, SeatsBar } from "./HomePage";
 
 type Props = { user: User | null; sessionChecked: boolean };
 
@@ -20,22 +21,30 @@ type Props = { user: User | null; sessionChecked: boolean };
 // cancelled and past ones), a Cancel button and a "Show attendees" toggle
 // on each.
 export function MyEventsPage({ user, sessionChecked }: Props) {
-  if (!sessionChecked) return <p className="muted">Loading…</p>;
+  if (!sessionChecked) return <p className="loading">Loading…</p>;
   if (!user) {
     return (
       <section>
-        <h2>My events</h2>
-        <p>
-          <Link to="/login">Log in</Link> to create and manage events.
+        <div className="page-heading">
+          <h1>My events</h1>
+        </div>
+        <p className="empty-state">
+          <span>
+            <Link to="/login">Log in</Link> to create and manage events.
+          </span>
         </p>
       </section>
     );
   }
   return (
     <section>
-      <h2>My events</h2>
-      <CreateEventForm />
-      <MyEventsList />
+      <div className="page-heading">
+        <h1>My events</h1>
+      </div>
+      <div className="my-events-layout">
+        <CreateEventForm />
+        <MyEventsList />
+      </div>
     </section>
   );
 }
@@ -112,44 +121,65 @@ function MyEventsList() {
   }
 
   return (
-    <>
-      <h3>Your events</h3>
-      {state.kind === "loading" && <p className="muted">Loading…</p>}
+    <div className="my-events-list">
+      <h2>Your events</h2>
+      {state.kind === "loading" && <p className="loading">Loading…</p>}
       {state.kind === "error" && <p role="alert">Could not load your events: {state.message}</p>}
       {state.kind === "loaded" && (
         <>
-          {state.events.length === 0 && <p className="muted">You haven't created any events yet.</p>}
+          {state.events.length === 0 && (
+            <div className="empty-state">
+              <p className="empty-state-title">You haven't created any events yet.</p>
+              <p className="muted">Use the form to create your first one.</p>
+            </div>
+          )}
           <ul className="event-list">
             {state.events.map((event) => (
-              <li key={event.id}>
-                <Link to={`/events/${event.id}`}>{event.title}</Link>{" "}
-                {event.status === "cancelled" && <span className="badge badge-cancelled">Cancelled</span>}
-                <div className="muted">
-                  <time dateTime={event.startsAt}>{formatEventTime(event.startsAt)}</time> · {event.location} ·{" "}
-                  {event.totalSeats - event.seatsLeft} of {event.totalSeats} seats booked
+              <li key={event.id} className="event-card">
+                <DateBadge startsAt={event.startsAt} />
+                <div className="event-card-body">
+                  <h3 className="event-card-title">
+                    <Link to={`/events/${event.id}`}>{event.title}</Link>{" "}
+                    {event.status === "cancelled" && <span className="badge badge-cancelled">Cancelled</span>}
+                  </h3>
+                  <p className="event-card-meta">{event.location}</p>
+                  <p className="event-card-meta">
+                    <time dateTime={event.startsAt}>{formatEventTime(event.startsAt)}</time>
+                  </p>
+                  <div className="seats">
+                    <SeatsBar seatsLeft={event.seatsLeft} totalSeats={event.totalSeats} />
+                    {event.totalSeats - event.seatsLeft} of {event.totalSeats} seats booked
+                  </div>
+                  <div className="event-card-actions">
+                    {/* Hidden for cancelled events. Started events still show it:
+                        the server is the judge (409 EVENT_STARTED), not this
+                        browser's clock. */}
+                    {event.status === "scheduled" && (
+                      <button
+                        type="button"
+                        className="button-danger"
+                        onClick={() => void handleCancel(event)}
+                        disabled={cancelling.has(event.id)}
+                      >
+                        {cancelling.has(event.id) ? "Cancelling…" : "Cancel event"}
+                      </button>
+                    )}
+                    {cancelErrors[event.id] && <p role="alert">Could not cancel: {cancelErrors[event.id]}</p>}
+                    <AttendeeList eventId={event.id} />
+                  </div>
                 </div>
-                {/* Hidden for cancelled events. Started events still show it:
-                    the server is the judge (409 EVENT_STARTED), not this
-                    browser's clock. */}
-                {event.status === "scheduled" && (
-                  <button type="button" onClick={() => void handleCancel(event)} disabled={cancelling.has(event.id)}>
-                    {cancelling.has(event.id) ? "Cancelling…" : "Cancel event"}
-                  </button>
-                )}
-                {cancelErrors[event.id] && <p role="alert">Could not cancel: {cancelErrors[event.id]}</p>}
-                <AttendeeList eventId={event.id} />
               </li>
             ))}
           </ul>
           {state.moreError && <p role="alert">Could not load more: {state.moreError}</p>}
           {state.nextCursor !== null && (
-            <button type="button" onClick={() => void loadMore()} disabled={state.loadingMore}>
+            <button type="button" className="load-more" onClick={() => void loadMore()} disabled={state.loadingMore}>
               {state.loadingMore ? "Loading…" : "Load more"}
             </button>
           )}
         </>
       )}
-    </>
+    </div>
   );
 }
 
@@ -204,7 +234,7 @@ function AttendeeList({ eventId }: { eventId: number }) {
       <button type="button" onClick={() => setState({ kind: "hidden" })}>
         Hide attendees
       </button>
-      {state.kind === "loading" && <p className="muted">Loading attendees…</p>}
+      {state.kind === "loading" && <p className="loading">Loading attendees…</p>}
       {state.kind === "error" && <p role="alert">Could not load attendees: {state.message}</p>}
       {state.kind === "loaded" && (
         <>
@@ -221,7 +251,7 @@ function AttendeeList({ eventId }: { eventId: number }) {
           </ul>
           {state.moreError && <p role="alert">Could not load more: {state.moreError}</p>}
           {state.nextCursor !== null && (
-            <button type="button" onClick={() => void loadMore()} disabled={state.loadingMore}>
+            <button type="button" className="load-more" onClick={() => void loadMore()} disabled={state.loadingMore}>
               {state.loadingMore ? "Loading…" : "Load more attendees"}
             </button>
           )}
@@ -260,7 +290,7 @@ function CreateEventForm() {
 
   return (
     <form onSubmit={(event) => void handleSubmit(event)}>
-      <h3>Create an event</h3>
+      <h2>Create an event</h2>
       <label>
         Title
         <input required maxLength={120} value={title} onChange={(e) => setTitle(e.target.value)} />
@@ -295,7 +325,7 @@ function CreateEventForm() {
         />
       </label>
       {error && <p role="alert">{error}</p>}
-      <button type="submit" disabled={busy}>
+      <button type="submit" className="button-primary" disabled={busy}>
         Create event
       </button>
     </form>

@@ -55,7 +55,7 @@ function LogInForm({ onLoggedIn }: Props) {
         />
       </label>
       {error && <p role="alert">{error}</p>}
-      <button type="submit" disabled={busy}>
+      <button type="submit" className="button-primary" disabled={busy}>
         Log in
       </button>
     </form>
@@ -91,7 +91,7 @@ function SignUpForm({ onLoggedIn }: Props) {
         />
       </label>
       {error && <p role="alert">{error}</p>}
-      <button type="submit" disabled={busy}>
+      <button type="submit" className="button-primary" disabled={busy}>
         Create account
       </button>
     </form>
