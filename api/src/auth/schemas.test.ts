@@ -16,7 +16,23 @@ describe("signupSchema", () => {
 
   it("requires a password of at least 8 characters", () => {
     expect(signupSchema.safeParse({ ...valid, password: "1234567" }).success).toBe(false);
-    expect(signupSchema.safeParse({ ...valid, password: "12345678" }).success).toBe(true);
+    expect(signupSchema.safeParse({ ...valid, password: "tr7 kqzw" }).success).toBe(true);
+  });
+
+  it("rejects the most common passwords, whatever their case, and says why", () => {
+    for (const password of ["12345678", "password123", "PassWord123", "qwertyuiop", "iloveyou"]) {
+      const result = signupSchema.safeParse({ ...valid, password });
+      expect(result.success, password).toBe(false);
+      expect(result.error?.issues[0]?.message, password).toMatch(/less common/);
+    }
+  });
+
+  it("has no composition rules: a plain phrase is fine, even one containing a common password", () => {
+    expect(signupSchema.safeParse({ ...valid, password: "my password is long" }).success).toBe(true);
+  });
+
+  it("only blocks common passwords at sign-up, so an existing account can still log in", () => {
+    expect(loginSchema.safeParse({ email: "a@example.com", password: "password123" }).success).toBe(true);
   });
 
   it("rejects passwords over 72 bytes, because bcrypt would silently ignore the rest", () => {
