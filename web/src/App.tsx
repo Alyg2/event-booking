@@ -50,21 +50,33 @@ export function App() {
         Demo site: data resets every night at 03:00 UTC.
       </p>
       <header className="site-header">
-        <Link to="/">Event booking</Link>
-        <nav>
-          {user ? (
-            <>
-              <Link to="/my-bookings">My bookings</Link>
-              <Link to="/my-events">My events</Link>
-              <span>Logged in as {user.displayName}</span>
-              <button type="button" onClick={() => void handleLogOut()}>
-                Log out
-              </button>
-            </>
-          ) : (
-            sessionChecked && <Link to="/login">Log in</Link>
-          )}
-        </nav>
+        <div className="site-header-inner">
+          <Link to="/" className="brand">
+            Event booking
+          </Link>
+          <nav aria-label="Main">
+            {user ? (
+              <>
+                <Link to="/my-bookings" className="nav-link" current={route.name === "myBookings"}>
+                  My bookings
+                </Link>
+                <Link to="/my-events" className="nav-link" current={route.name === "myEvents"}>
+                  My events
+                </Link>
+                <span className="nav-user">Logged in as {user.displayName}</span>
+                <button type="button" onClick={() => void handleLogOut()}>
+                  Log out
+                </button>
+              </>
+            ) : (
+              sessionChecked && (
+                <Link to="/login" className="nav-link" current={route.name === "login"}>
+                  Log in
+                </Link>
+              )
+            )}
+          </nav>
+        </div>
       </header>
       <main>
         {route.name === "home" && <HomePage />}

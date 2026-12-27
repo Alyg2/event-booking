@@ -10,6 +10,31 @@ type State =
   // while a page is on its way, so a double click doesn't ask twice.
   | { kind: "loaded"; events: PublicEvent[]; nextCursor: string | null; loadingMore: boolean; moreError?: string };
 
+// The calendar-style date on a card, in the viewer's own timezone. Hidden
+// from screen readers: the full date is always written next to it.
+export function DateBadge({ startsAt }: { startsAt: string }) {
+  const date = new Date(startsAt);
+  return (
+    <div className="date-badge" aria-hidden="true">
+      <span className="date-badge-month">{date.toLocaleDateString(undefined, { month: "short" })}</span>
+      <span className="date-badge-day">{date.getDate()}</span>
+    </div>
+  );
+}
+
+// How full an event is: the bar fills up as seats are booked, and turns
+// warning-coloured when a fifth of the seats or fewer are left. Hidden from
+// screen readers: the same numbers are always written next to it.
+export function SeatsBar({ seatsLeft, totalSeats }: { seatsLeft: number; totalSeats: number }) {
+  const nearlyFull = seatsLeft <= totalSeats * 0.2;
+  const percentBooked = ((totalSeats - seatsLeft) / totalSeats) * 100;
+  return (
+    <div className={nearlyFull ? "seats-bar seats-bar-warning" : "seats-bar"} aria-hidden="true">
+      <div className="seats-bar-fill" style={{ width: `${percentBooked}%` }} />
+    </div>
+  );
+}
+
 // "/": upcoming events, soonest first, 20 at a time with "Load more".
 export function HomePage() {
   const [state, setState] = useState<State>({ kind: "loading" });
@@ -56,35 +81,52 @@ export function HomePage() {
 
   return (
     <section>
-      <h2>Upcoming events</h2>
-      {state.kind === "loading" && <p className="muted">Loading…</p>}
+      <div className="page-heading">
+        <h1>Upcoming events</h1>
+        <p className="muted">Find something you like and book your seat.</p>
+      </div>
+      {state.kind === "loading" && <p className="loading">Loading…</p>}
       {state.kind === "error" && <p role="alert">Could not load events: {state.message}</p>}
       {state.kind === "loaded" && (
         <>
-          {state.events.length === 0 && <p className="muted">No upcoming events yet.</p>}
-          <ul className="event-list">
+          {state.events.length === 0 && (
+            <div className="empty-state">
+              <p className="empty-state-title">No upcoming events yet.</p>
+              <p className="muted">Check back soon.</p>
+            </div>
+          )}
+          <ul className="event-list event-grid">
             {state.events.map((event) => (
-              <li key={event.id}>
-                <Link to={`/events/${event.id}`}>{event.title}</Link>{" "}
-                {event.status === "cancelled" && <span className="badge badge-cancelled">Cancelled</span>}
-                <div className="muted">
+              <li key={event.id} className="event-card">
+                <DateBadge startsAt={event.startsAt} />
+                <div className="event-card-body">
+                  <h2 className="event-card-title">
+                    <Link to={`/events/${event.id}`}>{event.title}</Link>{" "}
+                    {event.status === "cancelled" && <span className="badge badge-cancelled">Cancelled</span>}
+                  </h2>
+                  <p className="event-card-meta">{event.location}</p>
                   {/* startsAt is UTC; shown in the viewer's own timezone. */}
-                  <time dateTime={event.startsAt}>{formatEventTime(event.startsAt)}</time> · {event.location} ·{" "}
-                  {event.seatsLeft} of {event.totalSeats} seats left
+                  <p className="event-card-meta">
+                    <time dateTime={event.startsAt}>{formatEventTime(event.startsAt)}</time>
+                  </p>
+                  <div className="seats">
+                    <SeatsBar seatsLeft={event.seatsLeft} totalSeats={event.totalSeats} />
+                    {event.seatsLeft} of {event.totalSeats} seats left
+                  </div>
                 </div>
               </li>
             ))}
           </ul>
           {state.moreError && <p role="alert">Could not load more: {state.moreError}</p>}
           {state.nextCursor !== null && (
-            <button type="button" onClick={() => void loadMore()} disabled={state.loadingMore}>
+            <button type="button" className="load-more" onClick={() => void loadMore()} disabled={state.loadingMore}>
               {state.loadingMore ? "Loading…" : "Load more"}
             </button>
           )}
         </>
       )}
       {health?.status === "ok" && (
-        <p className="muted">
+        <p className="health muted">
           API is up. Database: {health.db}. Redis: {health.redis}. Served by: {health.instance}.
         </p>
       )}
