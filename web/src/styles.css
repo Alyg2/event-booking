@@ -3,21 +3,26 @@
 :root {
   --ink: #16212e;
   --muted: #566272;
-  --page: #f5f7f8;
+  --page: #f3f6f7;
   --surface: #ffffff;
   --border: #dde3e8;
   /* Input borders are darker: WCAG asks 3:1 contrast for form controls. */
   --control-border: #7d8896;
-  --brand: #0f6b66;
-  --brand-dark: #0a4f4b;
-  --brand-tint: #e3f2f0;
+  --brand: #08756c;
+  --brand-dark: #054f4c;
+  --brand-tint: #d9f3ee;
+  --brand-gradient: linear-gradient(120deg, #062f3d 0%, #06625f 55%, #08806f 100%);
+  /* The one loud colour. Always with --ink text on it (contrast 10:1). */
+  --accent: #ffc233;
+  --accent-dark: #f5ae00;
   --warning: #b54708;
   --warning-tint: #fff3e0;
   --danger: #b42318;
   --danger-tint: #fdeceb;
   --radius: 12px;
   --radius-small: 8px;
-  --shadow: 0 1px 2px rgb(22 33 46 / 6%), 0 4px 14px rgb(22 33 46 / 5%);
+  --shadow: 0 1px 2px rgb(22 33 46 / 8%), 0 6px 20px rgb(22 33 46 / 8%);
+  --shadow-raised: 0 2px 4px rgb(22 33 46 / 10%), 0 14px 32px rgb(22 33 46 / 16%);
 
   color-scheme: light;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -106,11 +111,23 @@ a:hover {
 }
 
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
   color: var(--ink);
-  font-size: 1.2rem;
-  font-weight: 750;
+  font-size: 1.25rem;
+  font-weight: 800;
   letter-spacing: -0.02em;
   text-decoration: none;
+}
+
+/* The logo: a small tile in the brand colours. */
+.brand::before {
+  content: "";
+  width: 1.4rem;
+  height: 1.4rem;
+  background: linear-gradient(135deg, var(--accent) 0 35%, var(--brand) 35%);
+  border-radius: 6px;
 }
 
 .site-header nav {
@@ -141,11 +158,119 @@ a:hover {
   overflow-wrap: anywhere;
 }
 
-/* ---- Page layout ---- */
+.nav-link.nav-cta {
+  padding-inline: 1.1rem;
+  background: var(--brand);
+  color: #fff;
+}
+
+.nav-link.nav-cta:hover {
+  background: var(--brand-dark);
+}
+
+/* On a phone: name and Log out on the first row, the links on the second. */
+@media (max-width: 40rem) {
+  .site-header nav {
+    display: contents;
+  }
+
+  .brand {
+    flex: 1 1 calc(100% - 8rem);
+  }
+
+  .nav-link:not(.nav-cta) {
+    order: 1;
+  }
+
+  .nav-user {
+    order: 2;
+    flex: 1 1 0;
+    padding: 0;
+    font-size: 0.8rem;
+    line-height: 1.25;
+    text-align: right;
+  }
+
+  .site-header-inner {
+    gap: 0.4rem 0.25rem;
+  }
+}
+
+/* ---- Page layout ----
+   Three columns: gutter, content, gutter. Everything sits in the middle one;
+   the hero spans all three, so its colour reaches the edges of the window. */
 main {
-  max-width: 70rem;
+  display: grid;
+  grid-template-columns: minmax(1.25rem, 1fr) minmax(0, 67.5rem) minmax(1.25rem, 1fr);
+  align-content: start;
+  padding: 2.25rem 0 4rem;
+}
+
+main > * {
+  grid-column: 2;
+}
+
+.hero {
+  grid-column: 1 / -1;
+  margin-bottom: 2.25rem;
+  padding: clamp(2.5rem, 8vw, 5rem) 1.25rem;
+  background:
+    radial-gradient(circle at 88% 15%, rgb(255 194 51 / 38%), transparent 32%),
+    var(--brand-gradient);
+  color: #fff;
+}
+
+/* Touch the header, unless a notice sits in between. */
+.hero:first-child {
+  margin-top: -2.25rem;
+}
+
+.hero-inner {
+  display: grid;
+  gap: 1rem;
+  max-width: 67.5rem;
   margin: 0 auto;
-  padding: 2.25rem 1.25rem 4rem;
+}
+
+.hero h1 {
+  max-width: 14em;
+  text-wrap: balance;
+  font-size: clamp(2.1rem, 7vw, 3.75rem);
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+}
+
+.hero p {
+  max-width: 34em;
+  font-size: clamp(1.05rem, 2.5vw, 1.25rem);
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+/* The brand-coloured outline would vanish on the hero. */
+.hero :focus-visible {
+  outline-color: #fff;
+}
+
+.section-heading {
+  margin-bottom: 1.25rem;
+  font-size: 1.6rem;
+  letter-spacing: -0.02em;
+  scroll-margin-top: 1rem;
+}
+
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 1rem;
+  margin-bottom: 1.5rem;
 }
 
 .page-heading {
@@ -168,29 +293,71 @@ button {
   transition: background-color 120ms, border-color 120ms;
 }
 
-button:hover:not(:disabled) {
-  background: var(--brand-tint);
-  border-color: var(--brand);
+/* hover: hover = a real pointer. On a touch screen :hover would stick after
+   a tap and make the button look selected. */
+@media (hover: hover) {
+  button:hover:not(:disabled) {
+    background: var(--brand-tint);
+    border-color: var(--brand);
+  }
 }
 
 .button-primary {
   background: var(--brand);
   border-color: var(--brand);
+  box-shadow: 0 4px 12px rgb(8 117 108 / 30%);
   color: #fff;
+  font-weight: 700;
 }
 
-.button-primary:hover:not(:disabled) {
-  background: var(--brand-dark);
-  border-color: var(--brand-dark);
+@media (hover: hover) {
+  .button-primary:hover:not(:disabled) {
+    background: var(--brand-dark);
+    border-color: var(--brand-dark);
+  }
 }
 
 .button-danger {
   color: var(--danger);
 }
 
-.button-danger:hover:not(:disabled) {
-  background: var(--danger-tint);
-  border-color: var(--danger);
+@media (hover: hover) {
+  .button-danger:hover:not(:disabled) {
+    background: var(--danger-tint);
+    border-color: var(--danger);
+  }
+}
+
+/* Links that look like buttons. */
+.button-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 3rem;
+  padding: 0.5rem 1.4rem;
+  border: 2px solid transparent;
+  border-radius: var(--radius-small);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.button-accent,
+.button-accent:hover {
+  background: var(--accent);
+  color: var(--ink);
+}
+
+.button-accent:hover {
+  background: var(--accent-dark);
+}
+
+.button-ghost,
+.button-ghost:hover {
+  border-color: rgb(255 255 255 / 75%);
+  color: #fff;
+}
+
+.button-ghost:hover {
+  background: rgb(255 255 255 / 15%);
 }
 
 button:disabled {
@@ -257,8 +424,28 @@ textarea:focus-visible {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
   align-items: start;
   gap: 1.5rem;
+}
+
+.auth-page {
+  width: 100%;
   max-width: 54rem;
   margin: 0 auto;
+}
+
+.password-hint {
+  margin-top: -0.6rem;
+  padding-left: 0.6rem;
+  border-left: 4px solid var(--border);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.password-hint-okay {
+  border-color: var(--accent-dark);
+}
+
+.password-hint-good {
+  border-color: var(--brand);
 }
 
 /* ---- Messages: errors, success, loading, empty ---- */
@@ -344,6 +531,18 @@ textarea:focus-visible {
   box-shadow: var(--shadow);
 }
 
+.event-grid .event-card {
+  border-top: 4px solid var(--brand);
+  transition: box-shadow 150ms, transform 150ms;
+}
+
+@media (hover: hover) {
+  .event-grid .event-card:hover {
+    box-shadow: var(--shadow-raised);
+    transform: translateY(-3px);
+  }
+}
+
 .event-card-body {
   display: flex;
   flex: 1;
@@ -354,7 +553,8 @@ textarea:focus-visible {
 }
 
 .event-card-title {
-  font-size: 1.1rem;
+  font-size: 1.15rem;
+  font-weight: 750;
 }
 
 .event-card-title a {
@@ -392,16 +592,16 @@ textarea:focus-visible {
   align-self: flex-start;
   width: 3.5rem;
   overflow: hidden;
-  background: var(--brand-tint);
+  background: var(--accent);
   border-radius: var(--radius-small);
-  color: var(--brand-dark);
+  color: var(--ink);
   line-height: 1.2;
   text-align: center;
 }
 
 .date-badge-month {
   padding: 0.2rem 0;
-  background: var(--brand);
+  background: var(--ink);
   color: #fff;
   font-size: 0.75rem;
   font-weight: 700;
@@ -503,9 +703,9 @@ textarea:focus-visible {
   gap: 0.9rem;
 }
 
-/* Nothing to offer (full, started, cancelled): no empty box. */
-.booking:empty {
-  display: none;
+/* Why there is no Book button. */
+.booking-closed {
+  font-weight: 600;
 }
 
 .event-details dl {
