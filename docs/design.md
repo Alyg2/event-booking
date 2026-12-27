@@ -198,7 +198,7 @@ name, never email; no attendees) can't be forgotten in one endpoint.
   is `200` with the same event and no new version) and never touches
   bookings, so attendees still see "Event cancelled" in My bookings and the
   organizer keeps the attendee list.
-- **Edit** (API only in v1): any of title, description, location, startsAt,
+- **Edit**: any of title, description, location, startsAt,
   totalSeats; unknown fields are a 400 (silently ignoring `status` would make
   a client think it changed something). Every edit bumps `version`;
   `details_changed_at` moves only when `starts_at` or `location` really

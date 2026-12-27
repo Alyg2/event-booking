@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { appendPage, formatEventTime, listEvents, type PublicEvent } from "../events";
-import { fetchHealth, type Health } from "../health";
 import { Link } from "../Link";
 
 type State =
@@ -43,13 +42,6 @@ let lastSeen: State = { kind: "loading" };
 // "/": upcoming events, soonest first, 20 at a time with "Load more".
 export function HomePage() {
   const [state, setState] = useState<State>(lastSeen);
-  // A one-line API health check at the bottom: the quick "is the deploy
-  // alive?" signal (docs/todo-for-aly.md, issue 004).
-  const [health, setHealth] = useState<Health | null>(null);
-
-  useEffect(() => {
-    void fetchHealth().then(setHealth);
-  }, []);
 
   useEffect(() => {
     let current = true;
@@ -149,15 +141,6 @@ export function HomePage() {
               </button>
             )}
           </>
-        )}
-        {health?.status === "ok" && (
-          <p className="health muted">
-            API is up. Database: {health.db}. Redis: {health.redis}. Served by: {health.instance}.
-          </p>
-        )}
-        {/* Not when the list failed too: one message about it is enough. */}
-        {health?.status === "error" && state.kind === "loaded" && (
-          <p role="alert">Parts of the site may not work right now. {health.message}</p>
         )}
       </section>
     </>

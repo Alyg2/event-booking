@@ -80,8 +80,8 @@ These steps need your accounts. Do them in this order, **before** merging to
 7. **Merge to `main`** (via a PR from `build-all`). In the Actions tab, the
    `deploy` job should show the migrations, then "deploy …: build_in_progress"
    lines, then "deploy is live".
-8. **Check it:** open `https://<your-service>.onrender.com/` (the web page
-   says "API is up. Database: ok. Redis: ok.") and
+8. **Check it:** open `https://<your-service>.onrender.com/` (the footer
+   says "All systems normal") and
    `https://<your-service>.onrender.com/v1/health` (200). The first request
    after the service has been idle can take about a minute (free-tier cold
    start). Then tick the remaining boxes in `issues/done/004-deploy-pipeline.md`.
@@ -198,9 +198,9 @@ Nothing only you can do. Decisions to confirm:
    same instant written two ways (`...+01:00` vs `...Z`) counts as a
    different filter. Clients just echo the cursor with the same query, so
    this shouldn't matter in practice.
-3. **Health line kept on the home page.** The event list replaced the
-   placeholder, but "API is up. Database: ok. Redis: ok." stays at the
-   bottom, because step 8 of the 004 checklist above uses it.
+3. **Health status kept on the page.** The event list replaced the
+   placeholder, but the API's health is still shown (now in the footer, "All
+   systems normal"), because step 8 of the 004 checklist above uses it.
 
 To try it locally (with `npm run dev -w api` running):
 `curl -s 'localhost:3000/v1/events?limit=2'`, then repeat with

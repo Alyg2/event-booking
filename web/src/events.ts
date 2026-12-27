@@ -101,6 +101,63 @@ export function localInputToIso(value: string): string | null {
   return date.toISOString();
 }
 
+// What the event form holds: exactly what is in its inputs, all text.
+export type EventFormValues = {
+  title: string;
+  description: string;
+  location: string;
+  startsAt: string; // the viewer's local time, as <input type="datetime-local"> has it
+  totalSeats: string;
+};
+
+export const EMPTY_EVENT_FORM: EventFormValues = {
+  title: "",
+  description: "",
+  location: "",
+  startsAt: "",
+  totalSeats: "",
+};
+
+// The form pre-filled with an event, for the edit screen.
+export function eventFormValues(
+  event: Pick<PublicEvent, "title" | "description" | "location" | "startsAt" | "totalSeats">,
+): EventFormValues {
+  const { title, description, location, startsAt, totalSeats } = event;
+  return { title, description, location, startsAt: isoToLocalInput(startsAt), totalSeats: String(totalSeats) };
+}
+
+// The reverse of localInputToIso, to the minute: "2027-01-15T18:30:00.000Z"
+// becomes "2027-01-15T19:30" for a viewer in Paris in winter.
+function isoToLocalInput(iso: string): string {
+  const date = new Date(iso);
+  const two = (n: number) => String(n).padStart(2, "0");
+  const day = `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+  return `${day}T${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
+// The body of the PATCH: only the fields the organizer changed. Sending the
+// others back too could undo a change made meanwhile in another tab, and a
+// start time that lost its seconds in the form would count as a new time and
+// tell every attendee the event was "Updated".
+export function editedFields(before: EventFormValues, after: EventFormValues): Partial<CreateEventInput> {
+  const changes: Partial<CreateEventInput> = {};
+  if (after.title !== before.title) changes.title = after.title;
+  if (after.description !== before.description) changes.description = after.description;
+  if (after.location !== before.location) changes.location = after.location;
+  if (after.startsAt !== before.startsAt) changes.startsAt = localInputToIso(after.startsAt) ?? "";
+  if (after.totalSeats !== before.totalSeats) changes.totalSeats = Number(after.totalSeats);
+  return changes;
+}
+
+// PATCH /v1/events/:id, organizer only.
+export function editEvent(
+  id: number,
+  changes: Partial<CreateEventInput>,
+  fetchFn?: typeof fetch,
+): Promise<ApiResult<PublicEvent>> {
+  return apiRequest<PublicEvent>(`/v1/events/${id}`, { method: "PATCH", body: changes, fetchFn });
+}
+
 // An instant shown in the viewer's own timezone and language, e.g.
 // "Friday 15 January 2027 at 19:30 CET". The options are for tests; the app
 // passes none, so the browser's locale and timezone are used.

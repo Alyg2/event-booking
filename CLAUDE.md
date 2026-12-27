@@ -28,7 +28,8 @@ task list (done issues move to issues/done/).
 - API: Node.js + Express. Front end: React (Vite).
 - PostgreSQL for data, Redis for cache and rate limiting.
 - Local Postgres and Redis run via docker-compose.yml.
-- Tests: Vitest (+ Supertest for API endpoints).
+- Tests: Vitest (+ Supertest for API endpoints); Playwright for the main
+  flows end to end (`npm run test:e2e`, in `e2e/`).
 - package.json must always have `npm run test` and `npm run typecheck`
   scripts: the Ralph loop (ralph/prompt.md) runs them before every commit.
 - npm workspaces: `api/` and `web/`. The root `test` and `typecheck` scripts
@@ -37,7 +38,7 @@ task list (done issues move to issues/done/).
   - api: express, pg (raw parameterised SQL, no ORM), ioredis, zod, bcrypt,
     jose (HS256 pinned), helmet.
   - web: react, react-dom, vite, @vitejs/plugin-react.
-  - dev: typescript, tsx, vitest, supertest, @types/*.
+  - dev: typescript, tsx, vitest, supertest, @playwright/test, @types/*.
   - Deliberately not used: an ORM or query builder, cookie-parser, a logger
     library, express-rate-limit, socket.io, a migration library, dotenv
     (use `node --env-file`), React Router. Write the small versions by hand.
@@ -96,4 +97,5 @@ task list (done issues move to issues/done/).
 1. Tests written and passing; type check passing.
 2. Acceptance criteria in the issue are met.
 3. README or docs updated if behaviour or setup changed.
-4. Plain-English explanation given to me.
+4. Checked in a browser at desktop and phone width (any change to the UI).
+5. Plain-English explanation given to me.

@@ -90,7 +90,7 @@ minimal React front end of five screens.
 
 34. As an organizer, I want to create an event with title, description, date/time, location and total seats, so that people can book it.
 35. As an organizer, I want invalid input (past date, zero or absurd seat count, missing title) rejected with a clear message, so that I don't publish broken events.
-36. As an organizer, I want to edit my event's details (API only in v1), so that I can fix mistakes or move it.
+36. As an organizer, I want to edit my event's details, so that I can fix mistakes or move it.
 37. As an organizer, I want lowering the seat count below the number already booked to be rejected, so that nobody loses a seat they booked.
 38. As an organizer, I want to cancel my event, with cancelling twice being harmless, so that attendees see it won't happen.
 39. As an organizer, I want to be unable to edit or cancel an event after it has started, so that history stays truthful.
@@ -214,7 +214,7 @@ minimal React front end of five screens.
 ### Front end (minimal, plain CSS)
 
 - Five screens, each with its own URL: event list (`/`), event page (`/events/:id`), log in / sign up (`/login`), My bookings (`/my-bookings`), My events (`/my-events`, with create form, cancel button and attendee list).
-- Event editing and the date-range filter are API-only in v1.
+- The date-range filter is API-only in v1. **(changed after the build: editing has a screen, `/events/:id/edit`, with the create form pre-filled. It sends only the fields that changed.)**
 - Demo banner on every page.
 
 ### Deployment and operations
@@ -247,20 +247,20 @@ minimal React front end of five screens.
   - SPA fallback serves `index.html`; unknown `/v1/*` returns the JSON 404.
   - Migration runner: applies pending files once; a failing file rolls back.
 - Unit tests: cursor encode/decode, zod schemas, error mapper (23505, 23514), log redaction, config loader (missing or invalid variable is reported by name, without its value).
-- Front end: logic only (path matcher, single-flight refresh, ignore-older-version rule). The UI is checked by hand, as a deliberate scope decision.
+- Front end: logic only (path matcher, single-flight refresh, ignore-older-version rule). The UI is checked by hand, as a deliberate scope decision. **(changed after the build: plus Playwright tests of the main flows.)**
 - Prior art: none yet (empty repo). The first issues establish the test helpers that later tests reuse.
 
 ## Out of Scope
 
 - Paid tickets (Stripe), waitlists, email notifications, Google login, image uploads, mobile app.
 - Admin role and moderation (designed; listed as a next step in the design doc).
-- Event editing UI and date-range filter UI (API only).
+- Date-range filter UI (API only).
 - Optimistic locking for concurrent edits (last write wins).
 - Email verification and password reset.
 - Restoring a cancelled event.
 - Monitoring and alerting beyond logs.
 - Custom domain.
-- Component or end-to-end UI tests.
+- Component tests. **(changed after the build: the main flows have end-to-end tests, `e2e/`, run in CI.)**
 
 ## Further Notes
 

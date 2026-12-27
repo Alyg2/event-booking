@@ -176,8 +176,9 @@ You need **Node.js 22+** and **Docker** (Docker Desktop on Windows/macOS).
    ```
 
 6. Open http://localhost:5173. The home page lists upcoming events (with
-   **Load more**) and, at the bottom, the API's health, e.g. "API is up.
-   Database: ok. Redis: ok. Served by: <your hostname>." Click **Log in** to sign up or log in; the
+   **Load more**). The footer of every page shows the system status, e.g.
+   "All systems normal"; hover it for the details ("Database: ok. Redis: ok.
+   Served by: <your hostname>."). Click **Log in** to sign up or log in; the
    header then shows your display name.
 
 In development the page is served by Vite on port 5173, and Vite forwards
@@ -192,9 +193,17 @@ or invalid (never their values).
 Postgres and Redis must be running (`docker compose up -d --wait`).
 
 ```
-npm run test        # all tests, both workspaces
-npm run typecheck   # TypeScript, both workspaces
+npm run test        # unit and integration tests, both workspaces
+npm run typecheck   # TypeScript, both workspaces and e2e/
+npm run build       # production builds of both workspaces
+npm run test:e2e    # the main flows in a real browser (Playwright)
 ```
+
+The end-to-end tests (`e2e/`) need a browser once: `npx playwright install
+chromium`. They build the web app, start the real API on port 3200 and click
+through sign up, log in, log out, booking, cancelling, a full event and
+editing, each at desktop and phone size. They use their own database
+(`event_booking_e2e_test`, rebuilt on every run) and Redis database 2.
 
 Tests never touch your development data. They use a separate Postgres
 database, `event_booking_test`, and Redis database 1. Each test run drops and
@@ -205,7 +214,7 @@ Redis database 1. Test files run one at a time
 because they share that database. To point tests elsewhere, set
 `TEST_DATABASE_URL` and `TEST_REDIS_URL`.
 
-GitHub Actions runs `npm run typecheck` and `npm run test` on every push, with
+GitHub Actions runs the type check, the tests and the end-to-end tests on every push, with
 Postgres 17 and Redis 7 service containers (`.github/workflows/ci.yml`).
 
 ## Load-balanced demo (nginx + two API instances)
@@ -230,8 +239,8 @@ npm run demo:lb
 `up` first runs a one-off `migrate` container (the APIs start only after it
 succeeds), then the two APIs, then nginx once both pass their health check.
 The config is commented in [`nginx/nginx.conf`](nginx/nginx.conf). Open
-http://localhost:8080 and reload: the health line at the bottom says
-"Served by: api-1", then "api-2".
+http://localhost:8080 and reload, hovering the status in the footer each
+time: it says "Served by: api-1", then "api-2".
 
 What the demo prints, and what to look for (trimmed sample run):
 
@@ -440,7 +449,7 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 | `GET /v1/events/:id`   | Public. `200` event. `404 EVENT_NOT_FOUND`; `400 VALIDATION_FAILED` if the id isn't a positive whole number in range |
 | `GET /v1/events/:id/stream` | Public. Live seat count as Server-Sent Events (see "Live seat count" below). `200 text/event-stream` that stays open. `404 EVENT_NOT_FOUND` and `400 VALIDATION_FAILED` as normal JSON errors, before the stream starts |
 | `POST /v1/events/:id/cancel` | Needs a token; organizer only. `200` the cancelled event (`status: "cancelled"`, `cancelledAt` set, `version` + 1). Idempotent: cancelling again is `200` with the same event and no new version. Bookings are untouched. `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event), `404 EVENT_NOT_FOUND`, `409 EVENT_STARTED` |
-| `PATCH /v1/events/:id` | Needs a token; organizer only. API only (no edit screen in v1). Body: any of `title`, `description`, `location`, `startsAt`, `totalSeats` (same limits as create; at least one; any other field is `400`). Only the fields sent change. `200` the updated event; `version` + 1 on every edit; `detailsChangedAt` is set only when `startsAt` or `location` really changes. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `404 EVENT_NOT_FOUND`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 SEATS_BELOW_BOOKED` (`totalSeats` lower than the seats already booked). Last write wins |
+| `PATCH /v1/events/:id` | Needs a token; organizer only. Body: any of `title`, `description`, `location`, `startsAt`, `totalSeats` (same limits as create; at least one; any other field is `400`). Only the fields sent change. `200` the updated event; `version` + 1 on every edit; `detailsChangedAt` is set only when `startsAt` or `location` really changes. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `404 EVENT_NOT_FOUND`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 SEATS_BELOW_BOOKED` (`totalSeats` lower than the seats already booked). Last write wins |
 | `GET /v1/events/:id/attendees` | Needs a token; organizer only. Who has booked: active bookings only (cancelled ones are left out), oldest booking first (ties by booking id). Works on cancelled and past events too. Query `limit` (1 to 50, default 20), `cursor` (only valid for the same event's list). Each item: `{ bookingId, displayName, email, bookedAt }`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event: the event is public, so this reveals nothing), `404 EVENT_NOT_FOUND`. Emails appear only here; the public event endpoints never include attendees |
 | `GET /v1/me/events`    | Needs a token. Your events, cancelled and past ones included, newest start first (ties by id). Query `limit` (1 to 50, default 20), `cursor`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED` |
 | `POST /v1/events/:id/bookings` | Needs a token and an `Idempotency-Key` header (see "Safe retries" below). Books one seat for you (no body; organizers may book their own events). `201` booking + `Location: /v1/bookings/:id`; a repeat of the same key returns the stored `201` and books nothing. `400 IDEMPOTENCY_KEY_REQUIRED` (header missing or empty), `400 VALIDATION_FAILED` (bad id, key over 255 characters or not visible ASCII, or a body with fields), `401 UNAUTHENTICATED`, `422 IDEMPOTENCY_KEY_REUSED` (same key, different request), `404 EVENT_NOT_FOUND`, `409 EVENT_FULL`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 ALREADY_BOOKED` (you already hold an active booking for it) |

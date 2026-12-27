@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fetchHealth } from "./health";
+import { fetchHealth, systemStatus } from "./health";
 
 // A fake fetch that answers every request with the given status and JSON body.
 function respondWith(status: number, body: unknown): typeof fetch {
@@ -49,5 +49,31 @@ describe("fetchHealth", () => {
     const health = await fetchHealth(fetchFn);
 
     expect(health).toEqual({ status: "error", message: "We can't reach the server. Check your connection and try again." });
+  });
+});
+
+describe("systemStatus", () => {
+  it("is normal when everything is up, naming the instance in the details", () => {
+    expect(systemStatus({ status: "ok", db: "ok", redis: "ok", instance: "api-2" })).toEqual({
+      level: "ok",
+      text: "All systems normal",
+      details: "Database: ok. Redis: ok. Served by: api-2.",
+    });
+  });
+
+  it("admits it when Redis is down: the site works, without its extras", () => {
+    const status = systemStatus({ status: "ok", db: "ok", redis: "degraded", instance: "api-1" });
+
+    expect(status.level).toBe("degraded");
+    expect(status.text).toBe("Running, with some features limited");
+    expect(status.details).toContain("Redis: degraded");
+  });
+
+  it("reports a problem when the API is down", () => {
+    expect(systemStatus({ status: "error", message: "We can't reach the server." })).toEqual({
+      level: "down",
+      text: "Some things may not work right now",
+      details: "We can't reach the server.",
+    });
   });
 });

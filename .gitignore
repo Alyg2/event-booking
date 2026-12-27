@@ -14,3 +14,7 @@ ralph/context.md
 
 # Personal Claude Code settings (machine-specific permissions)
 .claude/settings.local.json
+
+# Playwright output
+test-results/
+playwright-report/

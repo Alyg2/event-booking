@@ -7,10 +7,15 @@
   ],
   "scripts": {
     "test": "npm run test --workspaces",
-    "typecheck": "npm run typecheck --workspaces",
-    "demo:lb": "node scripts/lb-demo.mjs"
+    "typecheck": "npm run typecheck --workspaces && tsc -p e2e",
+    "demo:lb": "node scripts/lb-demo.mjs",
+    "build": "npm run build --workspaces",
+    "test:e2e": "playwright test -c e2e"
   },
   "engines": {
     "node": ">=22"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
   }
 }

@@ -41,6 +41,14 @@ body {
   margin: 0;
 }
 
+/* A column as tall as the window; main grows, so the footer sits at the
+   bottom even on a short page. */
+#root {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
 h1,
 h2,
 h3,
@@ -201,6 +209,7 @@ a:hover {
    the hero spans all three, so its colour reaches the edges of the window. */
 main {
   display: grid;
+  flex: 1 0 auto;
   grid-template-columns: minmax(1.25rem, 1fr) minmax(0, 67.5rem) minmax(1.25rem, 1fr);
   align-content: start;
   padding: 2.25rem 0 4rem;
@@ -328,7 +337,26 @@ button {
   }
 }
 
-/* Links that look like buttons. */
+/* A link that looks like a normal button. */
+.button-secondary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0.5rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.button-secondary:hover {
+  background: var(--brand-tint);
+  border-color: var(--brand);
+}
+
+/* The hero's links that look like buttons. */
 .button-link {
   display: inline-flex;
   align-items: center;
@@ -662,11 +690,6 @@ textarea:focus-visible {
   color: var(--warning);
 }
 
-.health {
-  margin-top: 3rem;
-  font-size: 0.85rem;
-}
-
 /* ---- One event ---- */
 .event-header {
   display: flex;
@@ -760,7 +783,43 @@ textarea:focus-visible {
   box-shadow: var(--shadow);
 }
 
+/* ---- Footer ---- */
+.site-footer {
+  min-height: 3.5rem;
+  padding: 1rem 1.25rem;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+.status-dot {
+  display: inline-block;
+  width: 0.6rem;
+  height: 0.6rem;
+  margin-right: 0.5rem;
+  border-radius: 50%;
+}
+
+.status-dot-ok {
+  background: #17a34a;
+}
+
+.status-dot-degraded {
+  background: var(--accent-dark);
+}
+
+.status-dot-down {
+  background: var(--danger);
+}
+
 /* ---- My events ---- */
+.edit-event {
+  width: 100%;
+  max-width: 40rem;
+  margin: 0 auto;
+}
+
 .my-events-layout {
   display: grid;
   gap: 2rem;
