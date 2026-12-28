@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import type { ApiResult } from "../api";
 import { logIn, signUp, type User } from "../auth";
 import { Link } from "../Link";
-import { passwordHint } from "../passwords";
+import { NewPasswordField } from "../NewPasswordField";
 
 type Props = { onLoggedIn: (user: User) => void };
 
@@ -77,6 +77,9 @@ function LogInForm({ onLoggedIn }: Props) {
       <button type="submit" className="button-primary" disabled={busy}>
         Log in
       </button>
+      <p>
+        <Link to="/forgot-password">Forgot password?</Link>
+      </p>
     </form>
   );
 }
@@ -86,7 +89,6 @@ function SignUpForm({ onLoggedIn }: Props) {
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
   const { error, busy, submit } = useSubmit(onLoggedIn);
-  const hint = passwordHint(password);
 
   return (
     <form onSubmit={(event) => submit(event, () => signUp({ email, password, displayName }))}>
@@ -99,22 +101,7 @@ function SignUpForm({ onLoggedIn }: Props) {
         Email
         <input type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
       </label>
-      <label>
-        Password <span className="muted">(8 or more characters)</span>
-        <input
-          type="password"
-          autoComplete="new-password"
-          required
-          minLength={8}
-          aria-describedby="password-hint"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-      </label>
-      {/* Always there, so a screen reader notices when its text changes. */}
-      <p id="password-hint" className={`password-hint password-hint-${hint.level}`} aria-live="polite">
-        {password === "" ? "Tip: a few unrelated words are strong and easy to remember." : hint.text}
-      </p>
+      <NewPasswordField label="Password" value={password} onChange={setPassword} />
       {error && <p role="alert">{error}</p>}
       <button type="submit" className="button-primary" disabled={busy}>
         Create account

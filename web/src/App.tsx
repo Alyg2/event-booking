@@ -5,12 +5,17 @@ import { fetchHealth, systemStatus, type Health } from "./health";
 import { Link, usePath } from "./Link";
 import { EditEventPage } from "./pages/EditEventPage";
 import { EventPage } from "./pages/EventPage";
+import { ForgotPasswordPage } from "./pages/ForgotPasswordPage";
 import { HomePage } from "./pages/HomePage";
 import { LoginPage } from "./pages/LoginPage";
 import { MyBookingsPage } from "./pages/MyBookingsPage";
 import { MyEventsPage } from "./pages/MyEventsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
-import { matchRoute, navigate, pageTitle } from "./router";
+import { ResetPasswordPage } from "./pages/ResetPasswordPage";
+import { matchRoute, navigate, pageTitle, type Route } from "./router";
+
+// Pages nobody wants to land on after logging in.
+const NEVER_RETURN_TO: Route["name"][] = ["login", "forgotPassword", "resetPassword", "notFound"];
 
 export function App() {
   // Who is logged in. Held in memory only, like the access token.
@@ -22,13 +27,13 @@ export function App() {
   const [notice, setNotice] = useState<"sessionEnded" | "logOutFailed" | null>(null);
   const path = usePath();
   const route = matchRoute(path);
-  // The last page before /login, to go back to after logging in: whoever
+  // The last page before logging in, to go back to after logging in: whoever
   // clicked "Log in to book a seat" wants that event, not the home page.
   const returnTo = useRef("/");
 
   useEffect(() => {
     document.title = pageTitle(route);
-    if (route.name !== "login" && route.name !== "notFound") returnTo.current = path;
+    if (!NEVER_RETURN_TO.includes(route.name)) returnTo.current = path;
   }, [path]);
 
   useEffect(
@@ -59,6 +64,12 @@ export function App() {
     setUser(loggedIn);
     setNotice(null);
     navigate(returnTo.current);
+  }
+
+  // A password reset ended every session of that account. If it is the one
+  // logged in here, this comes back empty and the header says so.
+  async function handlePasswordReset() {
+    if (user) setUser(await restoreSession());
   }
 
   async function handleLogOut() {
@@ -124,6 +135,8 @@ export function App() {
         )}
         {route.name === "home" && <HomePage />}
         {route.name === "login" && <LoginPage user={user} sessionChecked={sessionChecked} onLoggedIn={handleLoggedIn} />}
+        {route.name === "forgotPassword" && <ForgotPasswordPage />}
+        {route.name === "resetPassword" && <ResetPasswordPage onReset={() => void handlePasswordReset()} />}
         {route.name === "event" && <EventPage id={route.id} user={user} />}
         {route.name === "editEvent" && <EditEventPage id={route.id} user={user} sessionChecked={sessionChecked} />}
         {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}

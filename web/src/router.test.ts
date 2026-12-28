@@ -49,6 +49,11 @@ describe("matchRoute", () => {
     expect(matchRoute("/my-bookings/")).toEqual({ name: "myBookings" });
   });
 
+  it("knows the password reset screens", () => {
+    expect(matchRoute("/forgot-password")).toEqual({ name: "forgotPassword" });
+    expect(matchRoute("/reset-password")).toEqual({ name: "resetPassword" });
+  });
+
   it("falls back to not found", () => {
     expect(matchRoute("/nope")).toEqual({ name: "notFound" });
   });

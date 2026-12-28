@@ -460,6 +460,10 @@ textarea:focus-visible {
   margin: 0 auto;
 }
 
+.auth-page-narrow {
+  max-width: 28rem;
+}
+
 .password-hint {
   margin-top: -0.6rem;
   padding-left: 0.6rem;

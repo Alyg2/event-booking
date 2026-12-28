@@ -36,6 +36,20 @@ export async function restoreSession(fetchFn?: typeof fetch): Promise<User | nul
   return me.ok ? me.data : null;
 }
 
+// Ask for a reset link. The answer is the same whether or not the address has
+// an account.
+export function requestPasswordReset(email: string, fetchFn?: typeof fetch): Promise<ApiResult<unknown>> {
+  return apiRequest("/v1/auth/forgot-password", { method: "POST", body: { email }, fetchFn });
+}
+
+// `token` comes from the link in the email.
+export function resetPassword(
+  input: { token: string; password: string },
+  fetchFn?: typeof fetch,
+): Promise<ApiResult<unknown>> {
+  return apiRequest("/v1/auth/reset-password", { method: "POST", body: input, fetchFn });
+}
+
 // Forget the access token first, whatever happens next: the user asked to be
 // logged out here. Then the server revokes the refresh token and clears the
 // cookie. If that fails (ok: false) the HttpOnly cookie is still there and

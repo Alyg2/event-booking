@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { getAccessToken, setAccessToken } from "./api";
-import { logIn, logOut, restoreSession, signUp } from "./auth";
+import { logIn, logOut, requestPasswordReset, resetPassword, restoreSession, signUp } from "./auth";
 
 const user = { id: 1, email: "aly@example.com", displayName: "Aly", createdAt: "2026-12-21T10:00:00.000Z" };
 
@@ -69,6 +69,31 @@ describe("restoreSession", () => {
 
     expect(await restoreSession(fetchFn)).toBeNull();
     expect(urls).toEqual(["/v1/auth/refresh"]);
+  });
+});
+
+describe("requestPasswordReset and resetPassword", () => {
+  function recorder(status: number, body: string | null) {
+    const calls: { url: string; method: string | undefined; body: unknown }[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body)) });
+      return new Response(body, { status });
+    };
+    return { calls, fetchFn };
+  }
+
+  it("send the email address, and the token with the new password", async () => {
+    const asked = recorder(202, "{}");
+    expect((await requestPasswordReset("aly@example.com", asked.fetchFn)).ok).toBe(true);
+    expect(asked.calls).toEqual([
+      { url: "/v1/auth/forgot-password", method: "POST", body: { email: "aly@example.com" } },
+    ]);
+
+    const changed = recorder(204, null);
+    expect((await resetPassword({ token: "t", password: "new words here" }, changed.fetchFn)).ok).toBe(true);
+    expect(changed.calls).toEqual([
+      { url: "/v1/auth/reset-password", method: "POST", body: { token: "t", password: "new words here" } },
+    ]);
   });
 });
 
