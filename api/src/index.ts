@@ -2,6 +2,7 @@ import { hostname } from "node:os";
 import { Redis } from "ioredis";
 import pg from "pg";
 import { createApp } from "./app.js";
+import { createBackground } from "./background.js";
 import { ConfigError, loadConfig, type Config } from "./config.js";
 import { createEmailSender } from "./email/create.js";
 import { createLiveUpdates } from "./live.js";
@@ -55,6 +56,8 @@ const subscriber = new Redis(config.REDIS_URL);
 subscriber.on("error", (err) => logger.warn("redis subscriber error", { err }));
 const live = createLiveUpdates({ publisher: redis, subscriber, logger });
 
+const background = createBackground(logger);
+
 const app = createApp({
   logger,
   db,
@@ -64,6 +67,7 @@ const app = createApp({
   // Only unset while email is off (config.ts requires it otherwise), and then
   // no link leaves the server.
   appUrl: config.APP_URL ?? `http://localhost:${config.PORT}`,
+  background,
   jwtSecret: config.JWT_SECRET,
   webDistDir: config.WEB_DIST_DIR,
   trustProxyHops: config.TRUST_PROXY_HOPS,
@@ -103,6 +107,9 @@ async function shutdown(signal: string): Promise<void> {
   const closed = new Promise<void>((resolve) => server.close(() => resolve()));
   await live.close();
   await closed;
+  // No more requests, so no new background work. Let what is left (emails on
+  // their way) finish while the database is still there.
+  await background.idle();
   await db.end();
   // quit() is refused while Redis is unreachable (no offline queue), so
   // fall back to just closing the socket.

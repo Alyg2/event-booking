@@ -15,13 +15,20 @@ const emailTooLong = "Must be at most 254 characters";
 // Trim and lowercase first, then check the format.
 const normalisedEmail = z.string().trim().toLowerCase();
 
+const emailAddress = normalisedEmail.pipe(
+  z.email("Must be a valid address, like name@example.com").max(254, emailTooLong),
+);
+
+// The rules for choosing a password, at sign-up and at a reset.
+const newPassword = z
+  .string()
+  .min(8, "Must be at least 8 characters")
+  .refine(fitsBcrypt, tooLong)
+  .refine((value) => !isCommonPassword(value), tooCommon);
+
 export const signupSchema = z.object({
-  email: normalisedEmail.pipe(z.email("Must be a valid address, like name@example.com").max(254, emailTooLong)),
-  password: z
-    .string()
-    .min(8, "Must be at least 8 characters")
-    .refine(fitsBcrypt, tooLong)
-    .refine((value) => !isCommonPassword(value), tooCommon),
+  email: emailAddress,
+  password: newPassword,
   displayName: z.string().trim().min(1, "Required").max(50, "Must be at most 50 characters"),
 });
 
@@ -32,5 +39,10 @@ export const loginSchema = z.object({
   password: z.string().min(1, "Required").refine(fitsBcrypt, tooLong),
 });
 
+export const forgotPasswordSchema = z.object({ email: emailAddress });
+
+export const resetPasswordSchema = z.object({ token: z.string().min(1, "Required"), password: newPassword });
+
 export type SignupInput = z.infer<typeof signupSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;

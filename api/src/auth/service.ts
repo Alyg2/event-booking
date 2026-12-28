@@ -101,11 +101,11 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
     return token;
   }
 
-  async function issue(row: UserRow): Promise<AuthResult> {
+  async function issue(client: Queryable, row: UserRow): Promise<AuthResult> {
     return {
       user: toUser(row),
       accessToken: await signAccessToken(jwtSecret, row.id, now()),
-      refreshToken: await storeRefreshToken(db, row.id),
+      refreshToken: await storeRefreshToken(client, row.id),
     };
   }
 
@@ -119,7 +119,7 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
         );
         const row = rows[0];
         if (!row) throw new Error("INSERT ... RETURNING returned no row");
-        return await issue(row);
+        return await issue(db, row);
       } catch (err) {
         // Let the unique constraint decide, rather than checking first: a
         // "SELECT then INSERT" would let two signups with one email race.
@@ -141,7 +141,19 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
       const matches = await hasher.compare(password, row?.password_hash ?? (await dummyHash));
       if (!row || !matches) throw invalidCredentials();
 
-      return issue(row);
+      // The password may have been reset while bcrypt was busy, and that reset
+      // must not miss this session. FOR SHARE locks the user's row until we
+      // commit: a reset (which updates that row) either came first, and then
+      // the hash is no longer the one we checked, or waits for us and ends
+      // the session we are about to create.
+      return withTransaction(db, async (client) => {
+        const unchanged = await client.query("SELECT 1 FROM users WHERE id = $1 AND password_hash = $2 FOR SHARE", [
+          row.id,
+          row.password_hash,
+        ]);
+        if (unchanged.rowCount === 0) throw invalidCredentials();
+        return issue(client, row);
+      });
     },
 
     verifyAccessToken(token) {
@@ -158,6 +170,14 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
       const hash = hashRefreshToken(token);
 
       const outcome = await withTransaction(db, async (client) => {
+        // Take turns with a password reset, for the same reason as in logIn:
+        // otherwise it could miss the new token we are about to insert. Two
+        // refreshes don't wait for each other here: FOR SHARE can be shared.
+        await client.query(
+          "SELECT 1 FROM users WHERE id = (SELECT user_id FROM refresh_tokens WHERE token_hash = $1) FOR SHARE",
+          [hash],
+        );
+
         // The happy path: revoke the token only if it is still live. This one
         // statement is the check *and* the change, so two requests with the
         // same token can't both pass: Postgres locks the row, the second

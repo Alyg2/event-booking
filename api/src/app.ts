@@ -4,7 +4,9 @@ import helmet from "helmet";
 import type { Redis } from "ioredis";
 import type pg from "pg";
 import { authRouter } from "./auth/routes.js";
+import { createPasswordReset } from "./auth/password-reset.js";
 import { createAuthService } from "./auth/service.js";
+import type { Background } from "./background.js";
 import { bookingsRouter } from "./bookings/routes.js";
 import { createBookingsService } from "./bookings/service.js";
 import type { EmailSender } from "./email/sender.js";
@@ -28,6 +30,9 @@ type AppDeps = {
   // from the request's Host header: an attacker could ask for a reset link
   // for you with their own host in it.
   appUrl: string;
+  // Runs work after the response, e.g. sending an email. The caller keeps it
+  // too: index.ts waits for it at shutdown, tests before they look.
+  background: Background;
   // Signs and verifies access tokens (JWT_SECRET).
   jwtSecret: string;
   // bcrypt cost factor. Default 10 (about 60 ms per hash); tests use 4.
@@ -54,6 +59,9 @@ export function createApp({
   db,
   redis,
   live,
+  emailSender,
+  appUrl,
+  background,
   jwtSecret,
   bcryptCost = 10,
   now = () => new Date(),
@@ -68,6 +76,7 @@ export function createApp({
   app.use(express.json());
 
   const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
+  const passwordReset = createPasswordReset({ db, emailSender, appUrl, bcryptCost });
   // Both services announce committed changes through live.publish.
   // The public event list is cached in Redis (cache-aside, 30 s TTL). It
   // shares the app's Redis client, so during an outage it fails fast and
@@ -81,7 +90,7 @@ export function createApp({
   v1.use(healthRouter({ logger, db, redis, instanceId }));
   // Rate limits share the app's clock, so tests can move to the next window.
   const limits = { redis, logger, now };
-  v1.use(authRouter(auth, limits));
+  v1.use(authRouter({ auth, passwordReset, background, limits }));
   v1.use(eventsRouter({ events, auth, now, limits, live }));
   v1.use(bookingsRouter({ bookings, auth, limits }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.

@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach } from "vitest";
 import { createApp } from "../app.js";
 import { toUser, USER_COLUMNS, type User, type UserRow } from "../auth/service.js";
 import { signAccessToken } from "../auth/tokens.js";
+import { createBackground } from "../background.js";
 import { createLiveUpdates } from "../live.js";
 import { createLogger } from "../logger.js";
 import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./config.js";
@@ -38,7 +39,8 @@ export const TEST_APP_URL = "https://app.test";
 // apps in one file behave like two API instances sharing one Redis.
 //
 // Emails go to a fake sender: read them in `emails.sent`, or make sending fail
-// with `emails.failWith(new Error("..."))`.
+// with `emails.failWith(new Error("..."))`. They are sent after the response, so
+// `await background.idle()` before looking.
 export function useTestApp(
   options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number; heartbeatMs?: number } = {},
 ) {
@@ -61,6 +63,7 @@ export function useTestApp(
   });
 
   const emails = createFakeEmailSender();
+  const background = createBackground(logger);
 
   const app = createApp({
     logger,
@@ -68,6 +71,7 @@ export function useTestApp(
     redis: options.appRedis ?? redis,
     live,
     emailSender: emails,
+    background,
     appUrl: TEST_APP_URL,
     jwtSecret: TEST_JWT_SECRET,
     bcryptCost: TEST_BCRYPT_COST,
@@ -81,6 +85,8 @@ export function useTestApp(
   beforeAll(() => live.ready);
 
   beforeEach(async () => {
+    // Work the previous test started must not write into this one.
+    await background.idle();
     logs.length = 0;
     emails.reset();
     fixedNow = null;
@@ -133,6 +139,7 @@ export function useTestApp(
     live,
     logs,
     emails,
+    background,
     createUser,
     setNow(date: Date | null) {
       fixedNow = date;
