@@ -1,6 +1,7 @@
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { DEMO_ATTENDEE, DEMO_EVENT_COUNT, resetDemo, seedDemo } from "./seed.js";
+import { DEMO_ATTENDEE } from "./demo-account.js";
+import { DEMO_EVENT_COUNT, resetDemo, seedDemo } from "./seed.js";
 import { TEST_BCRYPT_COST, useTestApp } from "./testing/app.js";
 import { seatCountMismatches } from "./testing/invariants.js";
 

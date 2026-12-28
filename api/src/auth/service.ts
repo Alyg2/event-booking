@@ -1,5 +1,6 @@
 import bcrypt from "bcrypt";
 import type pg from "pg";
+import { DEMO_ATTENDEE } from "../demo-account.js";
 import { AppError } from "../errors.js";
 import { isUniqueViolation } from "../pg-errors.js";
 import { withTransaction } from "../transaction.js";
@@ -14,6 +15,8 @@ export type User = {
   displayName: string;
   // Has confirmed their email address (email-verification.ts).
   emailVerified: boolean;
+  // The published demo account, which can't be changed (demo-account.ts).
+  isDemo: boolean;
   createdAt: string; // ISO 8601, UTC
 };
 
@@ -35,6 +38,7 @@ export function toUser(row: UserRow): User {
     email: row.email,
     displayName: row.display_name,
     emailVerified: row.email_verified_at !== null,
+    isDemo: row.email === DEMO_ATTENDEE.email,
     createdAt: row.created_at.toISOString(),
   };
 }
@@ -71,6 +75,8 @@ export type AuthService = {
   logIn(input: LoginInput): Promise<AuthResult>;
   // The user id inside a valid, unexpired token, or null.
   verifyAccessToken(token: string): Promise<number | null>;
+  // null also for someone who deleted their account: their access token can
+  // still be valid for up to 15 minutes.
   getUser(id: number): Promise<User | null>;
   // Rotate a refresh token. null = 401 (missing, unknown, expired, or reused
   // after the grace window, in which case its whole family is now revoked).
@@ -165,7 +171,9 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
     },
 
     async getUser(id) {
-      const { rows } = await db.query<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [id]);
+      const { rows } = await db.query<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1 AND deleted_at IS NULL`, [
+        id,
+      ]);
       return rows[0] ? toUser(rows[0]) : null;
     },
 

@@ -3,6 +3,8 @@ import express from "express";
 import helmet from "helmet";
 import type { Redis } from "ioredis";
 import type pg from "pg";
+import { accountRouter } from "./auth/account-routes.js";
+import { createAccountService } from "./auth/account.js";
 import { createEmailVerification } from "./auth/email-verification.js";
 import { authRouter } from "./auth/routes.js";
 import { createPasswordReset } from "./auth/password-reset.js";
@@ -90,8 +92,9 @@ export function createApp({
   // Both services announce committed changes through live.publish.
   // The public event list is cached in Redis (cache-aside, 30 s TTL). It
   // shares the app's Redis client, so during an outage it fails fast and
-  // falls back to Postgres. Only the events service invalidates it: create,
-  // edit and cancel change the list; bookings deliberately don't.
+  // falls back to Postgres. The events service invalidates it (create, edit
+  // and cancel change the list) and so does the account service (organizer
+  // names); bookings deliberately don't.
   const listCache = createListCache({ redis, logger, now });
   const events = createEventsService({
     db,
@@ -100,6 +103,7 @@ export function createApp({
     wakeEmailOutbox,
     emailChangeDelaySeconds,
   });
+  const account = createAccountService({ db, listCache });
   const bookings = createBookingsService({ db, publish: live.publish });
 
   const v1 = express.Router();
@@ -107,6 +111,7 @@ export function createApp({
   // Rate limits share the app's clock, so tests can move to the next window.
   const limits = { redis, logger, now };
   v1.use(authRouter({ auth, passwordReset, emailVerification, background, limits }));
+  v1.use(accountRouter({ account, auth }));
   v1.use(eventsRouter({ events, auth, now, limits, live }));
   v1.use(bookingsRouter({ bookings, auth, limits }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.

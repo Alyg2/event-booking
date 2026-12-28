@@ -26,11 +26,9 @@ const newPassword = z
   .refine(fitsBcrypt, tooLong)
   .refine((value) => !isCommonPassword(value), tooCommon);
 
-export const signupSchema = z.object({
-  email: emailAddress,
-  password: newPassword,
-  displayName: z.string().trim().min(1, "Required").max(50, "Must be at most 50 characters"),
-});
+const displayName = z.string().trim().min(1, "Required").max(50, "Must be at most 50 characters");
+
+export const signupSchema = z.object({ email: emailAddress, password: newPassword, displayName });
 
 // No email format check on login: a malformed email just fails like any
 // unknown email, with the one generic INVALID_CREDENTIALS.
@@ -45,6 +43,9 @@ export const resetPasswordSchema = z.object({ token: z.string().min(1, "Required
 
 export const verifyEmailSchema = z.object({ token: z.string().min(1, "Required") });
 
+export const changeNameSchema = z.object({ displayName });
+
 export type SignupInput = z.infer<typeof signupSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
+export type ChangeNameInput = z.infer<typeof changeNameSchema>;
