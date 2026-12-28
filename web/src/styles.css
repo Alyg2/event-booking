@@ -550,6 +550,9 @@ textarea:focus-visible {
 
 .empty-state {
   display: grid;
+  /* A long email address wraps instead of widening the column. */
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   justify-items: center;
   gap: 0.5rem;
   padding: 3rem 1.25rem;

@@ -12,13 +12,17 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("sign up, can't create events yet, confirm the address, create one", async ({ page }) => {
-  const email = newEmail();
+  // One long word, without hyphens to break at (see the box below).
+  const email = newEmail().replaceAll("-", "");
   await signUp(page, email);
   await expect(banner(page)).toContainText(email);
 
   await page.getByRole("link", { name: "My events" }).click();
   await expect(page.getByText("Confirm your email address first")).toBeVisible();
   await expect(page.getByRole("button", { name: "Create event" })).toHaveCount(0);
+  // The long address wraps instead of sticking out of its box.
+  const box = page.locator("section.empty-state");
+  expect(await box.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
 
   await page.goto(await linkInEmail(email, "/verify-email"));
   // The token is taken out of the address bar.
