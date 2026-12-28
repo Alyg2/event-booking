@@ -2,10 +2,12 @@ import bcrypt from "bcrypt";
 import type pg from "pg";
 import { AppError } from "../errors.js";
 import type { ListCache } from "../list-cache.js";
+import type { LiveUpdate } from "../live.js";
 import { withTransaction } from "../transaction.js";
+import { eraseAccount } from "./erase-account.js";
 import { unauthenticated } from "./middleware.js";
 import { hashRefreshToken } from "./refresh-tokens.js";
-import type { ChangeNameInput, ChangePasswordInput } from "./schemas.js";
+import type { ChangeNameInput, ChangePasswordInput, DeleteAccountInput } from "./schemas.js";
 import { toUser, USER_COLUMNS, type PasswordHasher, type User, type UserRow } from "./service.js";
 
 // What you can do to your own account (issue 029).
@@ -14,11 +16,18 @@ export type AccountService = {
   // Sets a new password and ends every session except the one this refresh
   // token belongs to. Throws AppError 403 WRONG_PASSWORD.
   changePassword(userId: number, input: ChangePasswordInput, refreshToken: string | undefined): Promise<void>;
+  // Cancels the user's upcoming events and bookings and erases who they were.
+  // Throws AppError 403 WRONG_PASSWORD.
+  deleteAccount(userId: number, input: DeleteAccountInput): Promise<void>;
 };
 
 type AccountDeps = {
   db: pg.Pool;
   listCache: ListCache;
+  // Announce a committed change (live.ts). Never throws.
+  publish: (update: LiveUpdate) => Promise<void>;
+  // Tells the outbox worker that emails were committed. Returns at once.
+  wakeEmailOutbox: () => void;
   bcryptCost: number;
   hasher?: PasswordHasher;
 };
@@ -27,7 +36,14 @@ type AccountDeps = {
 // is over".
 const wrongPassword = () => new AppError(403, "WRONG_PASSWORD", "That isn't your current password");
 
-export function createAccountService({ db, listCache, bcryptCost, hasher = bcrypt }: AccountDeps): AccountService {
+export function createAccountService({
+  db,
+  listCache,
+  publish,
+  wakeEmailOutbox,
+  bcryptCost,
+  hasher = bcrypt,
+}: AccountDeps): AccountService {
   // Returns the hash that the password matched, for lockUser below. bcrypt
   // takes about 60 ms, too long to hold locks for, so this runs before the
   // transaction.
@@ -98,6 +114,36 @@ export function createAccountService({ db, listCache, bcryptCost, hasher = bcryp
           [userId, refreshToken === undefined ? null : hashRefreshToken(refreshToken)],
         );
       });
+    },
+
+    async deleteAccount(userId, { password }) {
+      const checkedHash = await checkPassword(userId, password);
+
+      // One transaction: all of it, or none. The locks go in this order, so
+      // that nothing else that runs at the same time can deadlock with us:
+      //
+      // 1. The tokens from emails. A password reset locks its token and then
+      //    the user, so we do too.
+      // 2. The user, so nothing new can appear: login, refresh, booking and
+      //    creating an event all lock this row FOR SHARE first (active-user.ts),
+      //    wait for us, and then find no active user. The weak lock that
+      //    queueing an email to this user takes still gets through. It has to:
+      //    an organizer cancelling an event holds that event, which we want
+      //    next, while they queue the email.
+      // 3. The events, by id (erase-account.ts).
+      // 4. The user again. Changing a unique column (email) needs the
+      //    strongest lock, which waits for the weak ones too. Last, so we are
+      //    not holding up anyone we could be waiting for.
+      const changedEvents = await withTransaction(db, async (client) => {
+        await client.query("DELETE FROM email_tokens WHERE user_id = $1", [userId]);
+        await lockUser(client, userId, checkedHash);
+        return eraseAccount(client, userId);
+      });
+
+      // AFTER COMMIT, as when an event is cancelled (events/service.ts).
+      wakeEmailOutbox();
+      await listCache.invalidate();
+      for (const update of changedEvents) void publish(update);
     },
   };
 }

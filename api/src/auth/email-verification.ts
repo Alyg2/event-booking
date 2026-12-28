@@ -41,7 +41,7 @@ export function createEmailVerification({ db, emailSender, appUrl }: EmailVerifi
   return {
     async sendLink(userId) {
       const { rows } = await db.query<{ email: string }>(
-        "SELECT email FROM users WHERE id = $1 AND email_verified_at IS NULL",
+        "SELECT email FROM users WHERE id = $1 AND email_verified_at IS NULL AND deleted_at IS NULL",
         [userId],
       );
       const user = rows[0];
@@ -68,9 +68,13 @@ export function createEmailVerification({ db, emailSender, appUrl }: EmailVerifi
         if (userId === null) throw invalidToken();
         // COALESCE keeps the first date, if a password reset confirmed the
         // address before this link was opened.
-        await client.query("UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $1", [
-          userId,
-        ]);
+        const { rowCount } = await client.query(
+          `UPDATE users SET email_verified_at = COALESCE(email_verified_at, now())
+           WHERE id = $1 AND deleted_at IS NULL`,
+          [userId],
+        );
+        // Their account was deleted while this token was on its way.
+        if (rowCount === 0) throw invalidToken();
       });
     },
   };

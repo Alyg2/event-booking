@@ -2,9 +2,9 @@ import express from "express";
 import { createLimiter, rateLimited, type RateLimitDeps } from "../rate-limit.js";
 import { parse } from "../validation.js";
 import type { AccountService } from "./account.js";
-import { readCookie, REFRESH_COOKIE } from "./cookies.js";
+import { clearRefreshCookie, readCookie, REFRESH_COOKIE } from "./cookies.js";
 import { refuseDemoAccount, requireAuth, userIdOf } from "./middleware.js";
-import { changeNameSchema, changePasswordSchema } from "./schemas.js";
+import { changeNameSchema, changePasswordSchema, deleteAccountSchema } from "./schemas.js";
 import type { AuthService } from "./service.js";
 
 type AccountRouterDeps = { account: AccountService; auth: AuthService; limits: RateLimitDeps };
@@ -40,6 +40,16 @@ export function accountRouter({ account, auth, limits }: AccountRouterDeps): exp
     const input = parse(changePasswordSchema, req.body);
     const refreshToken = readCookie(req.headers.cookie, REFRESH_COOKIE);
     await withPasswordLimit(req, res, () => account.changePassword(userIdOf(req), input, refreshToken));
+    res.status(204).end();
+  });
+
+  // 204; 400, 401, 403 WRONG_PASSWORD / DEMO_ACCOUNT, 429. A POST to a
+  // sub-path, because it needs the password in a body, and proxies and clients
+  // may drop the body of a DELETE.
+  router.post("/me/delete", requireAuth(auth), refuseDemoAccount(auth), async (req, res) => {
+    const input = parse(deleteAccountSchema, req.body);
+    await withPasswordLimit(req, res, () => account.deleteAccount(userIdOf(req), input));
+    clearRefreshCookie(res);
     res.status(204).end();
   });
 

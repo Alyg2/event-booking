@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import bcrypt from "bcrypt";
 import { describe, expect, it } from "vitest";
 import { TEST_APP_URL, TEST_BCRYPT_COST, TEST_JWT_SECRET, useTestApp } from "../testing/app.js";
+import { untilWaiting } from "../testing/locks.js";
 import { createEmailToken } from "./email-tokens.js";
 import { createPasswordReset } from "./password-reset.js";
 import { createAuthService } from "./service.js";
@@ -25,17 +26,6 @@ async function liveSessions(): Promise<number> {
   return rows[0]!.count;
 }
 
-// Resolves once this many connections to this database wait for a row lock.
-async function untilWaiting(count: number): Promise<void> {
-  for (;;) {
-    const { rows } = await db.query<{ waiting: number }>(
-      `SELECT count(*)::int AS waiting FROM pg_stat_activity
-       WHERE datname = current_database() AND wait_event_type = 'Lock'`,
-    );
-    if (rows[0]!.waiting >= count) return;
-  }
-}
-
 describe("a password reset at the same moment as", () => {
   it("a refresh: the token that refresh hands out is dead too", async () => {
     const auth = authWith();
@@ -52,9 +42,9 @@ describe("a password reset at the same moment as", () => {
         createHash("sha256").update(refreshToken).digest("hex"),
       ]);
       const refreshing = auth.refresh(refreshToken);
-      await untilWaiting(1);
+      await untilWaiting(db, 1);
       const resetting = passwordReset.reset({ token: resetToken, password: NEW_PASSWORD });
-      await untilWaiting(2);
+      await untilWaiting(db, 2);
       await blocker.query("COMMIT");
       await Promise.all([refreshing, resetting]);
     } finally {

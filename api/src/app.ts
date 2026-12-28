@@ -89,7 +89,7 @@ export function createApp({
   const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
   const passwordReset = createPasswordReset({ db, emailSender, appUrl, bcryptCost });
   const emailVerification = createEmailVerification({ db, emailSender, appUrl });
-  // Both services announce committed changes through live.publish.
+  // The events, bookings and account services announce committed changes through live.publish.
   // The public event list is cached in Redis (cache-aside, 30 s TTL). It
   // shares the app's Redis client, so during an outage it fails fast and
   // falls back to Postgres. The events service invalidates it (create, edit
@@ -103,7 +103,13 @@ export function createApp({
     wakeEmailOutbox,
     emailChangeDelaySeconds,
   });
-  const account = createAccountService({ db, listCache, bcryptCost });
+  const account = createAccountService({
+    db,
+    listCache,
+    publish: live.publish,
+    wakeEmailOutbox,
+    bcryptCost,
+  });
   const bookings = createBookingsService({ db, publish: live.publish });
 
   const v1 = express.Router();

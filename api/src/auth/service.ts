@@ -142,7 +142,7 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
 
     async logIn({ email, password }) {
       const { rows } = await db.query<UserRow & { password_hash: string }>(
-        `SELECT ${USER_COLUMNS}, password_hash FROM users WHERE email = $1`,
+        `SELECT ${USER_COLUMNS}, password_hash FROM users WHERE email = $1 AND deleted_at IS NULL`,
         [email],
       );
       const row = rows[0];

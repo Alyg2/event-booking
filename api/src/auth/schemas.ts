@@ -56,8 +56,11 @@ export const changePasswordSchema = z
     message: "Must be different from the current one",
   });
 
+export const deleteAccountSchema = z.object({ password: currentPassword });
+
 export type SignupInput = z.infer<typeof signupSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
 export type ChangeNameInput = z.infer<typeof changeNameSchema>;
 export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
+export type DeleteAccountInput = z.infer<typeof deleteAccountSchema>;

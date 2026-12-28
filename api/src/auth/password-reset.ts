@@ -77,11 +77,12 @@ export function createPasswordReset({ db, emailSender, appUrl, bcryptCost }: Pas
         // confirmed too, if it wasn't yet.
         const { rows } = await client.query<{ email: string }>(
           `UPDATE users SET password_hash = $2, email_verified_at = COALESCE(email_verified_at, now())
-           WHERE id = $1 RETURNING email`,
+           WHERE id = $1 AND deleted_at IS NULL RETURNING email`,
           [userId, passwordHash],
         );
         const user = rows[0];
-        if (!user) throw new Error("the token's user doesn't exist");
+        // Their account was deleted while this token was on its way.
+        if (!user) throw invalidToken();
 
         // End every session: the reset may be because someone stole the old
         // password. Tokens that were already 'rotated' get the new reason too,

@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { lockActiveUser } from "../auth/active-user.js";
 import { AppError } from "../errors.js";
 import { queueEventEmails } from "../email/outbox.js";
 import type { ListCache } from "../list-cache.js";
@@ -43,7 +44,7 @@ export type PublicEvent = {
   updatedAt: string;
 };
 
-type PublicEventRow = {
+export type PublicEventRow = {
   id: number;
   organizer_id: number;
   organizer_display_name: string;
@@ -168,7 +169,8 @@ export function myEventsPageQuery(
 export type Attendee = {
   bookingId: number;
   displayName: string;
-  email: string;
+  // null if they deleted their account (their name is "Deleted user" then).
+  email: string | null;
   // When the booking was made, ISO 8601 UTC.
   bookedAt: string;
 };
@@ -176,7 +178,7 @@ export type Attendee = {
 type AttendeeRow = {
   id: number;
   display_name: string;
-  email: string;
+  email: string | null;
   created_at: Date;
   // created_at as text with all six microsecond digits, cursor only.
   created_at_key: string;
@@ -211,7 +213,9 @@ export function attendeesPageQuery(
   }
   values.push(limit + 1);
   return {
-    text: `SELECT b.id, u.display_name, u.email, b.created_at,
+    // A deleted account has a made-up email (auth/erase-account.ts): don't show
+    // it. CASE without ELSE gives NULL.
+    text: `SELECT b.id, u.display_name, CASE WHEN u.deleted_at IS NULL THEN u.email END AS email, b.created_at,
                   to_char(b.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_key
            FROM bookings b
            JOIN users u ON u.id = b.user_id
@@ -378,17 +382,21 @@ export function createEventsService({
       // starts_at is sent as the client's string ("...+01:00"), not a JS
       // Date: Postgres parses the offset itself and keeps microseconds.
       // seats_booked, status and version take their defaults.
-      const { rows } = await db.query<{ id: number }>(
-        `INSERT INTO events (organizer_id, title, description, location, starts_at, total_seats)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id`,
-        [organizerId, input.title, input.description, input.location, input.startsAt, input.totalSeats],
-      );
-      const id = rows[0]?.id;
-      if (id === undefined) throw new Error("insert returned no row");
+      const id = await withTransaction(db, async (client) => {
+        await lockActiveUser(client, organizerId);
+        const { rows } = await client.query<{ id: number }>(
+          `INSERT INTO events (organizer_id, title, description, location, starts_at, total_seats)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id`,
+          [organizerId, input.title, input.description, input.location, input.startsAt, input.totalSeats],
+        );
+        const row = rows[0];
+        if (!row) throw new Error("insert returned no row");
+        return row.id;
+      });
       // Read it back through the one public read path, so the response is
       // exactly what GET /v1/events/:id returns (organizer name included).
-      // AFTER COMMIT (the INSERT is its own transaction): a new event is
+      // AFTER COMMIT (withTransaction returns after it): a new event is
       // a real change to the public list, so make every cached page miss.
       // Awaited, so the organizer's next list request already sees it.
       await listCache.invalidate();
