@@ -6,7 +6,8 @@ export function VerifyEmailBanner({ email }: { email: string }) {
   return (
     <section className="verify-banner" aria-label="Confirm your email address">
       <p>
-        <strong>Confirm your email address to create events.</strong> Open the link we emailed to {email}.
+        <strong>Confirm your email address to create events.</strong> Open the link we emailed to {email}. Until then we
+        also can't email you when an event you booked changes.
       </p>
       <ResendVerification email={email} />
     </section>

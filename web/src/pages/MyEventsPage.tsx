@@ -97,9 +97,8 @@ function MyEventsList({ canCreate }: { canCreate: boolean }) {
 
   async function handleCancel(event: PublicEvent) {
     // The confirm step: cancelling is final, there is no undo.
-    if (!window.confirm(`Cancel "${event.title}"? This can't be undone. Bookings stay, marked "Event cancelled".`)) {
-      return;
-    }
+    const question = `Cancel "${event.title}"? This can't be undone. People who booked get an email, and their bookings stay, marked "Event cancelled".`;
+    if (!window.confirm(question)) return;
     setCancelling((ids) => new Set(ids).add(event.id));
     setCancelErrors((errors) => {
       const next = { ...errors };
