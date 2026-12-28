@@ -54,6 +54,10 @@ describe("matchRoute", () => {
     expect(matchRoute("/reset-password")).toEqual({ name: "resetPassword" });
   });
 
+  it("knows the email confirmation screen", () => {
+    expect(matchRoute("/verify-email")).toEqual({ name: "verifyEmail" });
+  });
+
   it("falls back to not found", () => {
     expect(matchRoute("/nope")).toEqual({ name: "notFound" });
   });

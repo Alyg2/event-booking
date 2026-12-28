@@ -1,35 +1,11 @@
-import { randomInt, randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { latestEmailTo } from "./emails";
+import { createAccount, linkInEmail, logIn, newIp, PASSWORD as OLD_PASSWORD } from "./accounts";
 
-// "Forgot password?", with the email read from the folder the server writes
-// to. Every test uses its own address and its own IP (rate limits).
+// "Forgot password?", with the email read from the folder the server writes to.
 
-const OLD_PASSWORD = "three unrelated words";
 const NEW_PASSWORD = "four other unrelated words";
-const newIp = () => `10.${randomInt(256)}.${randomInt(256)}.${randomInt(256)}`;
 
-async function createAccount(request: APIRequestContext): Promise<string> {
-  const email = `e2e-${randomUUID()}@example.com`;
-  const res = await request.post("/v1/auth/signup", {
-    headers: { "X-Forwarded-For": newIp() },
-    data: { email, password: OLD_PASSWORD, displayName: "E2E user" },
-  });
-  expect(res.status()).toBe(201);
-  return email;
-}
-
-// The reset link in the newest email. Pass the previous link to wait for the
-// next email instead.
-async function resetLink(email: string, previous = ""): Promise<string> {
-  let link = "";
-  await expect(async () => {
-    link = /^http\S+\/reset-password#\S+$/m.exec(await latestEmailTo(email))?.[0] ?? "";
-    expect(link).not.toBe("");
-    expect(link).not.toBe(previous);
-  }).toPass({ timeout: 10_000 });
-  return link;
-}
+const resetLink = (email: string, previous?: string) => linkInEmail(email, "/reset-password", previous);
 
 async function askForLink(request: APIRequestContext, email: string, previous?: string): Promise<string> {
   const res = await request.post("/v1/auth/forgot-password", {
@@ -45,19 +21,12 @@ async function choosePassword(page: Page, password: string) {
   await page.getByRole("button", { name: "Change password" }).click();
 }
 
-async function logIn(page: Page, email: string, password: string) {
-  const form = page.locator("form", { has: page.getByRole("heading", { name: "Log in" }) });
-  await form.getByLabel("Email").fill(email);
-  await form.getByLabel("Password").fill(password);
-  await form.getByRole("button", { name: "Log in" }).click();
-}
-
 test.beforeEach(async ({ page }) => {
   await page.setExtraHTTPHeaders({ "X-Forwarded-For": newIp() });
 });
 
 test("forgot password: ask for a link, choose a new password, log in with it", async ({ page, request }) => {
-  const email = await createAccount(request);
+  const { email } = await createAccount(request);
 
   await page.goto("/login");
   await page.getByRole("link", { name: "Forgot password?" }).click();
@@ -85,7 +54,7 @@ test("forgot password: ask for a link, choose a new password, log in with it", a
 });
 
 test("a reset link that was already used offers a new one", async ({ page, request }) => {
-  const email = await createAccount(request);
+  const { email } = await createAccount(request);
   const link = await askForLink(request, email);
   const used = await request.post("/v1/auth/reset-password", {
     headers: { "X-Forwarded-For": newIp() },
@@ -111,7 +80,7 @@ test("the reset page without a token explains what to do", async ({ page }) => {
 // Only the part after the "#" changes, so the browser doesn't load the page
 // again: the page itself has to notice.
 test("a newer link opened in the same tab replaces the old one", async ({ page, request }) => {
-  const email = await createAccount(request);
+  const { email } = await createAccount(request);
   const older = await askForLink(request, email);
   const newer = await askForLink(request, email, older);
 
@@ -127,7 +96,7 @@ test("a newer link opened in the same tab replaces the old one", async ({ page, 
 });
 
 test("resetting while logged in logs this browser out", async ({ page, request }) => {
-  const email = await createAccount(request);
+  const { email } = await createAccount(request);
   await page.goto("/login");
   await logIn(page, email, OLD_PASSWORD);
   await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();

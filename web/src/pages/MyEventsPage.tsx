@@ -45,8 +45,8 @@ export function MyEventsPage({ user, sessionChecked }: Props) {
         <h1>My events</h1>
       </div>
       <div className="my-events-layout">
-        <CreateEventForm />
-        <MyEventsList />
+        {user.emailVerified ? <CreateEventForm /> : <ConfirmEmailFirst email={user.email} />}
+        <MyEventsList canCreate={user.emailVerified} />
       </div>
     </section>
   );
@@ -57,7 +57,7 @@ type ListState =
   | { kind: "error"; message: string }
   | { kind: "loaded"; events: PublicEvent[]; nextCursor: string | null; loadingMore: boolean; moreError?: string };
 
-function MyEventsList() {
+function MyEventsList({ canCreate }: { canCreate: boolean }) {
   const [state, setState] = useState<ListState>({ kind: "loading" });
   // Ids being cancelled right now (button disabled), and the last error
   // per event, shown next to it.
@@ -133,7 +133,7 @@ function MyEventsList() {
           {state.events.length === 0 && (
             <div className="empty-state">
               <p className="empty-state-title">You haven't created any events yet.</p>
-              <p className="muted">Use the form to create your first one.</p>
+              {canCreate && <p className="muted">Use the form to create your first one.</p>}
             </div>
           )}
           <ul className="event-list">
@@ -266,6 +266,18 @@ function AttendeeList({ eventId }: { eventId: number }) {
         </>
       )}
     </div>
+  );
+}
+
+// Instead of the form: the server would refuse it (403 EMAIL_NOT_VERIFIED), so
+// say so before anyone fills it in. The banner above has the Resend button.
+function ConfirmEmailFirst({ email }: { email: string }) {
+  return (
+    <section className="empty-state">
+      <h2>Confirm your email address first</h2>
+      <p>Everyone can see your events, so we make sure that organizers can be reached.</p>
+      <p className="muted">Open the link we emailed to {email}, then create your event here. You can book seats meanwhile.</p>
+    </section>
   );
 }
 

@@ -1,8 +1,24 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { getAccessToken, setAccessToken } from "./api";
-import { logIn, logOut, requestPasswordReset, resetPassword, restoreSession, signUp } from "./auth";
+import {
+  fetchMe,
+  logIn,
+  logOut,
+  requestPasswordReset,
+  resendVerification,
+  resetPassword,
+  restoreSession,
+  signUp,
+  verifyEmail,
+} from "./auth";
 
-const user = { id: 1, email: "aly@example.com", displayName: "Aly", createdAt: "2026-12-21T10:00:00.000Z" };
+const user = {
+  id: 1,
+  email: "aly@example.com",
+  displayName: "Aly",
+  emailVerified: false,
+  createdAt: "2026-12-21T10:00:00.000Z",
+};
 
 function respondWith(status: number, body: unknown): typeof fetch {
   return async () => new Response(JSON.stringify(body), { status });
@@ -94,6 +110,42 @@ describe("requestPasswordReset and resetPassword", () => {
     expect(changed.calls).toEqual([
       { url: "/v1/auth/reset-password", method: "POST", body: { token: "t", password: "new words here" } },
     ]);
+  });
+});
+
+describe("confirming an email address", () => {
+  it("sends the token from the link", async () => {
+    const calls: { url: string; method: string | undefined; body: unknown }[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body)) });
+      return new Response(null, { status: 204 });
+    };
+
+    expect((await verifyEmail("t", fetchFn)).ok).toBe(true);
+
+    expect(calls).toEqual([{ url: "/v1/auth/verify-email", method: "POST", body: { token: "t" } }]);
+  });
+
+  it("asks for a new link, also when the access token has just expired", async () => {
+    setAccessToken("expired");
+    const calls: string[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push(String(input));
+      if (String(input) === "/v1/auth/refresh") return new Response(JSON.stringify({ accessToken: "new" }));
+      const accepted = new Headers(init?.headers).get("Authorization") === "Bearer new";
+      return new Response("{}", { status: accepted ? 202 : 401 });
+    };
+
+    expect((await resendVerification(fetchFn)).ok).toBe(true);
+
+    const path = "/v1/auth/resend-verification";
+    expect(calls).toEqual([path, "/v1/auth/refresh", path]);
+  });
+
+  it("fetchMe returns the user as the server knows them now", async () => {
+    const result = await fetchMe(respondWith(200, { ...user, emailVerified: true }));
+
+    expect(result).toEqual({ ok: true, status: 200, data: { ...user, emailVerified: true } });
   });
 });
 

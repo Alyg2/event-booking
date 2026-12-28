@@ -35,6 +35,7 @@ export type Route =
   | { name: "login" }
   | { name: "forgotPassword" }
   | { name: "resetPassword" }
+  | { name: "verifyEmail" }
   | { name: "event"; id: string }
   | { name: "editEvent"; id: string }
   | { name: "myEvents" }
@@ -46,6 +47,7 @@ export function matchRoute(path: string): Route {
   if (matchPath("/login", path)) return { name: "login" };
   if (matchPath("/forgot-password", path)) return { name: "forgotPassword" };
   if (matchPath("/reset-password", path)) return { name: "resetPassword" };
+  if (matchPath("/verify-email", path)) return { name: "verifyEmail" };
   const event = matchPath("/events/:id", path);
   if (event?.id) return { name: "event", id: event.id };
   const edit = matchPath("/events/:id/edit", path);
@@ -60,6 +62,7 @@ const PAGE_NAMES: Record<Route["name"], string | null> = {
   login: "Log in",
   forgotPassword: "Forgot password",
   resetPassword: "Choose a new password",
+  verifyEmail: "Confirm your email address",
   event: "Event", // the event page replaces it with the event's own title
   editEvent: "Edit event",
   myEvents: "My events",

@@ -1,29 +1,12 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import { resetPassword } from "../auth";
 import { Link } from "../Link";
 import { NewPasswordField } from "../NewPasswordField";
+import { useLinkToken } from "../useLinkToken";
 
 // The link in the email is /reset-password#<token>.
-const tokenInUrl = () => window.location.hash.slice(1);
-
 export function ResetPasswordPage({ onReset }: { onReset: () => void }) {
-  const [token, setToken] = useState(tokenInUrl);
-
-  useEffect(() => {
-    function takeToken() {
-      const found = tokenInUrl();
-      if (!found) return;
-      setToken(found);
-      // Take it out of the address bar and this tab's history, where someone
-      // else could read or copy it. The page remembers it.
-      window.history.replaceState(null, "", window.location.pathname);
-    }
-    takeToken();
-    // Another link opened in this tab only changes the part after the "#":
-    // no page load, just this event.
-    window.addEventListener("hashchange", takeToken);
-    return () => window.removeEventListener("hashchange", takeToken);
-  }, []);
+  const token = useLinkToken();
 
   if (!token) {
     return (

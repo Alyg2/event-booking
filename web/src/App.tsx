@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { onSessionEnded } from "./api";
-import { logOut, restoreSession, type User } from "./auth";
+import { fetchMe, logOut, restoreSession, type User } from "./auth";
 import { fetchHealth, systemStatus, type Health } from "./health";
 import { Link, usePath } from "./Link";
 import { EditEventPage } from "./pages/EditEventPage";
@@ -12,10 +12,12 @@ import { MyBookingsPage } from "./pages/MyBookingsPage";
 import { MyEventsPage } from "./pages/MyEventsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { ResetPasswordPage } from "./pages/ResetPasswordPage";
+import { VerifyEmailPage } from "./pages/VerifyEmailPage";
 import { matchRoute, navigate, pageTitle, type Route } from "./router";
+import { VerifyEmailBanner } from "./VerifyEmailBanner";
 
 // Pages nobody wants to land on after logging in.
-const NEVER_RETURN_TO: Route["name"][] = ["login", "forgotPassword", "resetPassword", "notFound"];
+const NEVER_RETURN_TO: Route["name"][] = ["login", "forgotPassword", "resetPassword", "verifyEmail", "notFound"];
 
 export function App() {
   // Who is logged in. Held in memory only, like the access token.
@@ -59,6 +61,26 @@ export function App() {
       cancelled = true;
     };
   }, []);
+
+  // Take over what the server knows about the user, e.g. that the email
+  // address is confirmed now. If they logged out or switched accounts while we
+  // asked, the answer is out of date: ignore it.
+  async function reloadUser() {
+    const me = await fetchMe();
+    if (me.ok) setUser((current) => (current?.id === me.data.id ? me.data : current));
+  }
+
+  // The link in the email usually opens in a new tab. When you come back to
+  // this one, ask whether the address is confirmed, so the banner goes away.
+  const unverified = user !== null && !user.emailVerified;
+  useEffect(() => {
+    if (!unverified) return;
+    function handleVisibilityChange() {
+      if (document.visibilityState === "visible") void reloadUser();
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, [unverified]);
 
   function handleLoggedIn(loggedIn: User) {
     setUser(loggedIn);
@@ -133,10 +155,23 @@ export function App() {
             </button>
           </div>
         )}
+        {/* Not on the page that does the confirming. key: another account starts afresh. */}
+        {user && !user.emailVerified && route.name !== "verifyEmail" && (
+          <VerifyEmailBanner key={user.id} email={user.email} />
+        )}
         {route.name === "home" && <HomePage />}
         {route.name === "login" && <LoginPage user={user} sessionChecked={sessionChecked} onLoggedIn={handleLoggedIn} />}
         {route.name === "forgotPassword" && <ForgotPasswordPage />}
         {route.name === "resetPassword" && <ResetPasswordPage onReset={() => void handlePasswordReset()} />}
+        {route.name === "verifyEmail" && (
+          <VerifyEmailPage
+            user={user}
+            sessionChecked={sessionChecked}
+            onVerified={() => {
+              if (user) void reloadUser();
+            }}
+          />
+        )}
         {route.name === "event" && <EventPage id={route.id} user={user} />}
         {route.name === "editEvent" && <EditEventPage id={route.id} user={user} sessionChecked={sessionChecked} />}
         {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}

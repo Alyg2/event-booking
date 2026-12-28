@@ -282,6 +282,32 @@ main > * {
   margin-bottom: 1.5rem;
 }
 
+/* "Confirm your email address": a to-do, not an error, so not red. */
+.verify-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  margin-bottom: 1.5rem;
+  padding: 0.7rem 0.9rem;
+  background: var(--warning-tint);
+  border-left: 4px solid var(--warning);
+  border-radius: var(--radius-small);
+}
+
+/* Long email addresses wrap instead of widening the page. */
+.verify-banner p {
+  flex: 1 1 18rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The answer to "Resend email" gets a row of its own. */
+.verify-banner > [role] {
+  flex-basis: 100%;
+}
+
 .page-heading {
   display: grid;
   gap: 0.4rem;
