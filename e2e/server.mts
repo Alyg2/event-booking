@@ -2,10 +2,12 @@
 // from one origin as in production. Same code as `npm start`, on its own
 // database (dropped and rebuilt by the real migrations on every run) and
 // Redis index, so your development data is never touched.
+import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { Redis } from "ioredis";
 import { MIGRATIONS_DIR, migrate } from "../api/src/migrate.js";
 import { recreateDatabase } from "../api/src/testing/databases.js";
+import { EMAIL_DIR } from "./emails.js";
 
 const REDIS_URL = "redis://localhost:6379/2";
 
@@ -17,6 +19,9 @@ const redis = new Redis(REDIS_URL);
 await redis.flushdb();
 await redis.quit();
 
+// Emails of the previous run.
+await rm(EMAIL_DIR, { recursive: true, force: true });
+
 Object.assign(process.env, {
   DATABASE_URL: databaseUrl,
   REDIS_URL,
@@ -25,6 +30,9 @@ Object.assign(process.env, {
   // per-IP limits stay on without every test sharing one counter.
   TRUST_PROXY_HOPS: "1",
   INSTANCE_ID: "e2e",
+  // Emails become files the tests can read (emails.ts); nothing is sent.
+  EMAIL_FILE_DIR: EMAIL_DIR,
+  APP_URL: `http://localhost:${process.env.PORT}`,
   WEB_DIST_DIR: fileURLToPath(new URL("../web/dist", import.meta.url)),
 });
 
