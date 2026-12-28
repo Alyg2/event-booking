@@ -32,6 +32,8 @@ Object.assign(process.env, {
   INSTANCE_ID: "e2e",
   // Emails become files the tests can read (emails.ts); nothing is sent.
   EMAIL_FILE_DIR: EMAIL_DIR,
+  // Instead of a minute: the wait before "the time or place changed" emails.
+  EMAIL_CHANGE_DELAY_SECONDS: "1",
   APP_URL: `http://localhost:${process.env.PORT}`,
   WEB_DIST_DIR: fileURLToPath(new URL("../web/dist", import.meta.url)),
 });
