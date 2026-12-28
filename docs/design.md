@@ -82,8 +82,8 @@ injected so tests can check expiry without sleeping and hash quickly.
   - Trade-off vs stateless JWT refresh tokens: one database lookup per
     refresh (every 15 minutes per user), in exchange for logout and theft
     detection that actually work.
-- **Forgotten password** and **confirming an email address** have their own
-  sections below.
+- **Forgotten password**, **confirming an email address** and **your account**
+  (new password, deleting it) have their own sections below.
 - **Authorization** is authentication plus ownership (no roles in v1),
   checked on the server for every protected route. Missing or invalid token
   = `401 UNAUTHENTICATED`; someone else's event = `403 FORBIDDEN` (events are
@@ -718,6 +718,67 @@ would let a second instance hear about new rows at once, but holds a connection
 open. Today another instance looks only when it starts or queues something
 itself, which is fine with one instance.
 
+## Your account
+
+`api/src/auth/account.ts` (what you can do), `erase-account.ts` (the deletion
+itself), `active-user.ts` (the lock that booking and creating an event take).
+
+**Deleting = anonymising.** Events and bookings point at the user's row. A
+cascading delete would silently take other people's bookings with it. So the row
+stays, and everything personal in it is overwritten, with `deleted_at` as the
+mark. "Deleted user" is simply the name in the row, so queries need no special
+case. The email becomes `deleted-<id>`: unique, and without an `@`, so nobody can
+sign up with it. Only the attendee list looks at `deleted_at`, to show no address
+instead of a made-up one.
+
+**What is upcoming goes, what has started stays.** Nobody would be left to run an
+upcoming event, so it is cancelled, and the outbox tells the attendees. A past
+event is part of other people's history.
+
+**Nothing may slip through at the same moment.** Checking "is this account
+deleted?" before a booking isn't enough: the deletion can commit right after the
+check. So the check is a lock. Booking and creating an event start with `SELECT
+... WHERE deleted_at IS NULL FOR SHARE` on their own user, like login and refresh.
+Either they come first, and the deletion waits and then cancels what they made;
+or the deletion comes first, and they find nobody and answer 401. `FOR SHARE` can
+be shared, and every user has their own row, so bookings don't wait for each
+other because of it.
+
+**No deadlocks: one order of locks.** Two transactions that each hold what the
+other wants would wait forever; Postgres then kills one, and a user sees a 500.
+The deletion takes its locks in this order:
+
+1. *Tokens from emails*, because a password reset takes token, then user.
+2. *The user, `FOR NO KEY UPDATE`.* That stops everything that takes `FOR SHARE`,
+   but not the weak `FOR KEY SHARE` that Postgres takes on a user when a new row
+   points at them. It must not: an organizer cancelling an event holds that event
+   and queues an email for our user, while we wait for that event. A plain `FOR
+   UPDATE` would be a deadlock.
+3. *The events, by id*, so two deletions that share events queue up.
+4. *The user again*, by changing the email. A unique column needs the strongest
+   lock, so this comes last.
+
+Booking takes its lock before it stores the idempotency key: that insert takes
+the weak lock, and asking for a stronger one while a deletion is already waiting
+is a deadlock too. Each of these rules has a test that fails without it.
+
+**Changing the password.** bcrypt runs before the transaction, because it is slow
+and would hold the locks; inside, we check that the hash is still the one we
+compared. Every other session ends, including tokens rotated less than 10 seconds
+ago, which would otherwise pass in the grace window. "This session" is the
+*family* of the refresh cookie, so a second tab keeps working even if it is
+refreshing right now. The browser sends that cookie only to `/v1/auth`, so the
+endpoint lives there. Alternative: the family id as a claim in the access token.
+That works on any path, but makes every token carry something one endpoint needs.
+
+**403 for a wrong password**, not 401: the web app takes a 401 as "your access
+token expired" and would refresh and try again. Guesses are limited to 5 per 15
+minutes per user, for someone who finds a computer you left logged in.
+
+**The demo account is off limits**, or one visitor would lock everyone else out
+until the nightly reset. The API says so with `isDemo`, so the web app doesn't
+need to know the address.
+
 ## Searching events
 
 Issue 027. `GET /v1/events?q=` and the form on the home page
@@ -841,6 +902,15 @@ is bounded instead:
   change; the banner tells them so.
 - **Moving an event and moving it back** still sends one email, with the
   details it had all along.
+
+- **A deleted account's access token lives on for up to 15 minutes.** It can't
+  book, create or open `/v1/me`, but it can still read the lists that belonged to
+  that account, e.g. the attendees of its past events: those endpoints trust the
+  token without asking the database who is behind it.
+- **What you typed into an event stays** if the event does: deleting an account
+  doesn't look for personal data in titles and descriptions.
+- **An email that is being sent at that very moment** can still arrive after the
+  account is gone.
 
 ## What I'd change at 100x users
 

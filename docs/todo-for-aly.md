@@ -754,3 +754,23 @@ Decisions to confirm:
 - Sent rows are deleted, so there's no history of who was emailed; Brevo's own
   log has it.
 - An organizer who edits again within the minute starts that minute anew.
+
+## 029 Account page
+
+Nothing to set up.
+
+1. **On your computer**: `npm run migrate -w api` (new column
+   `users.deleted_at`). Then sign up with a throwaway address, click your name in
+   the header, and try all three forms.
+2. **On the live site**, after the deploy: log in as the demo account and open
+   `/account`. It should explain why there are no forms.
+
+Decisions to confirm:
+
+- The endpoint for a new password is `POST /v1/auth/change-password`, not
+  `/v1/me/password` as the issue suggested. The refresh cookie is only sent to
+  `/v1/auth`, and it says which session to keep.
+- Bookings of an upcoming event that was already cancelled are cancelled too when
+  you delete your account. Only what has started counts as history.
+- An organizer sees a deleted attendee as "Deleted user" without an address
+  (`email: null` in the API).

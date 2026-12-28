@@ -33,11 +33,11 @@ Why not delete the row: events and bookings point at it. A cascade would silentl
 
 ## Acceptance criteria
 
-- [ ] Migration, backward compatible
-- [ ] API tests for every rule above
-- [ ] The header name updates at once after a name change; organizer names on events follow (the list cache too)
-- [ ] Playwright: change name; change password then log in with it and not the old one; delete, then can't log in, the event is cancelled and the seat is free
-- [ ] README, PRD and design doc updated
+- [x] Migration, backward compatible
+- [x] API tests for every rule above
+- [x] The header name updates at once after a name change; organizer names on events follow (the list cache too)
+- [x] Playwright: change name; change password then log in with it and not the old one; delete, then can't log in, the event is cancelled and the seat is free
+- [x] README, PRD and design doc updated
 
 ## Blocked by
 
@@ -46,3 +46,19 @@ Why not delete the row: events and bookings point at it. A cascade would silentl
 ## User stories addressed
 
 New: "As a user, I want to change my name and password and delete my account, so that I control my own data."
+
+## Notes
+
+- `POST /v1/auth/change-password` instead of `/v1/me/password`: the refresh
+  cookie, which says which session to keep, is only sent to `/v1/auth`.
+- Lock order when deleting: email tokens, user (`FOR NO KEY UPDATE`), events by
+  id, user again (the new email). The reasons are in `api/src/auth/account.ts`
+  and in the design doc, "Your account". Whatever creates something for a user
+  calls `lockActiveUser(client, userId)` first in its transaction.
+- `user.isDemo` is new in the API, so the web app can explain the demo account
+  without knowing its address. `DEMO_ATTENDEE` moved to `api/src/demo-account.ts`.
+- Attendee list: `email` is `null` for a deleted account.
+- An event with a waiting email to the deleted user is locked too, although
+  nothing in it may change: whoever cancels it deletes the same outbox rows.
+- `api/src/testing/locks.ts`: `untilWaiting` and `whileLocked`, to make two
+  transactions overlap on purpose.
