@@ -15,6 +15,15 @@ type HealthDeps = {
 export function healthRouter({ logger, db, redis, instanceId }: HealthDeps): express.Router {
   const router = express.Router();
 
+  // Liveness: "is this process up and answering?" It must never touch Postgres
+  // or Redis. Render polls it every few seconds and the keep-alive job every
+  // 10 minutes; a query here would keep Neon awake all month and use up its
+  // free compute hours (docs/design.md "Keeping the free tier awake").
+  router.get("/health/live", (_req, res) => {
+    res.json({ status: "ok", instance: instanceId });
+  });
+
+  // Readiness: "can this server do useful work?", so it asks the database.
   router.get("/health", async (_req, res) => {
     try {
       await db.query("SELECT 1");

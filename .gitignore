@@ -15,6 +15,9 @@ ralph/context.md
 # Personal Claude Code settings (machine-specific permissions)
 .claude/settings.local.json
 
+# Emails written to files in development and end-to-end tests (EMAIL_FILE_DIR)
+.emails/
+
 # Playwright output
 test-results/
 playwright-report/

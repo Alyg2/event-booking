@@ -1,26 +1,18 @@
-import { randomInt, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import {
+  createAccount,
+  createVerifiedAccount,
+  logIn as fillLogIn,
+  newEmail,
+  newIp,
+  signUp,
+  type Account,
+} from "./accounts";
 
 // The main flows, in a real browser against the real API, Postgres and Redis.
 // Every test makes its own users and events, so they can run in parallel and
 // in any order. Whatever isn't being tested is set up through the API.
-
-const PASSWORD = "three unrelated words";
-const newEmail = () => `e2e-${randomUUID()}@example.com`;
-const newIp = () => `10.${randomInt(256)}.${randomInt(256)}.${randomInt(256)}`;
-
-type Account = { email: string; token: string };
-
-async function createAccount(request: APIRequestContext): Promise<Account> {
-  const email = newEmail();
-  const res = await request.post("/v1/auth/signup", {
-    headers: { "X-Forwarded-For": newIp() },
-    data: { email, password: PASSWORD, displayName: "E2E user" },
-  });
-  expect(res.status()).toBe(201);
-  const { accessToken } = (await res.json()) as { accessToken: string };
-  return { email, token: accessToken };
-}
 
 async function createEvent(request: APIRequestContext, organizer: Account, totalSeats: number) {
   const title = `Gig ${randomUUID().slice(0, 8)}`;
@@ -36,20 +28,8 @@ async function createEvent(request: APIRequestContext, organizer: Account, total
 
 async function logIn(page: Page, email: string) {
   await page.goto("/login");
-  const form = page.locator("form", { has: page.getByRole("heading", { name: "Log in" }) });
-  await form.getByLabel("Email").fill(email);
-  await form.getByLabel("Password").fill(PASSWORD);
-  await form.getByRole("button", { name: "Log in" }).click();
+  await fillLogIn(page, email);
   await expect(page.getByRole("button", { name: "Log out" })).toBeVisible();
-}
-
-async function signUp(page: Page, email: string) {
-  await page.goto("/login");
-  const form = page.locator("form", { has: page.getByRole("heading", { name: "Sign up" }) });
-  await form.getByLabel("Display name").fill("Ada");
-  await form.getByLabel("Email").fill(email);
-  await form.getByLabel("Password").fill(PASSWORD);
-  await form.getByRole("button", { name: "Create account" }).click();
 }
 
 test.beforeEach(async ({ page }) => {
@@ -98,7 +78,7 @@ test("log out lands on the home page, and a reload doesn't log you back in", asy
 });
 
 test("book a seat, then cancel the booking", async ({ page, request }) => {
-  const event = await createEvent(request, await createAccount(request), 5);
+  const event = await createEvent(request, await createVerifiedAccount(request), 5);
   await logIn(page, (await createAccount(request)).email);
   await page.goto(`/events/${event.id}`);
   await expect(page.getByText("5 of 5")).toBeVisible();
@@ -116,8 +96,25 @@ test("book a seat, then cancel the booking", async ({ page, request }) => {
   await expect(page.getByRole("button", { name: "Book a seat" })).toBeVisible();
 });
 
+test("an event cancelled while you look at it no longer says you're booked", async ({ page, request }) => {
+  const organizer = await createVerifiedAccount(request);
+  const event = await createEvent(request, organizer, 5);
+  await logIn(page, (await createAccount(request)).email);
+  await page.goto(`/events/${event.id}`);
+  await page.getByRole("button", { name: "Book a seat" }).click();
+  await expect(page.getByText("See you there!")).toBeVisible();
+
+  const cancelled = await request.post(`/v1/events/${event.id}/cancel`, {
+    headers: { Authorization: `Bearer ${organizer.token}` },
+  });
+  expect(cancelled.status()).toBe(200);
+
+  await expect(page.getByText("This event has been cancelled by the organizer.")).toBeVisible();
+  await expect(page.getByText("See you there!")).toHaveCount(0);
+});
+
 test("a full event says why you can't book", async ({ page, request }) => {
-  const organizer = await createAccount(request);
+  const organizer = await createVerifiedAccount(request);
   const event = await createEvent(request, organizer, 1);
   const booked = await request.post(`/v1/events/${event.id}/bookings`, {
     headers: { Authorization: `Bearer ${organizer.token}`, "Idempotency-Key": randomUUID() },
@@ -132,7 +129,7 @@ test("a full event says why you can't book", async ({ page, request }) => {
 });
 
 test("edit my event: the form is pre-filled and the change is saved", async ({ page, request }) => {
-  const organizer = await createAccount(request);
+  const organizer = await createVerifiedAccount(request);
   const event = await createEvent(request, organizer, 5);
   await logIn(page, organizer.email);
   await page.getByRole("link", { name: "My events" }).click();

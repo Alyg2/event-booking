@@ -1,11 +1,20 @@
 import { createHash } from "node:crypto";
 import express from "express";
+import type { Background } from "../background.js";
 import { createLimiter, rateLimit, rateLimited, type RateLimitDeps } from "../rate-limit.js";
 import { parse } from "../validation.js";
 import { AppError } from "../errors.js";
 import { clearRefreshCookie, readCookie, REFRESH_COOKIE, setRefreshCookie } from "./cookies.js";
+import type { EmailVerification } from "./email-verification.js";
 import { requireAuth, unauthenticated, userIdOf } from "./middleware.js";
-import { loginSchema, signupSchema } from "./schemas.js";
+import type { PasswordReset } from "./password-reset.js";
+import {
+  forgotPasswordSchema,
+  loginSchema,
+  resetPasswordSchema,
+  signupSchema,
+  verifyEmailSchema,
+} from "./schemas.js";
 import type { AuthResult, AuthService } from "./service.js";
 
 const invalidRefreshToken = () =>
@@ -25,7 +34,21 @@ const clientIp = (req: express.Request) => req.ip ?? "unknown";
 // "Sam@Example.com " and "sam@example.com" share one counter.
 const emailKey = (email: string) => createHash("sha256").update(email).digest("hex");
 
-export function authRouter(auth: AuthService, limits: RateLimitDeps): express.Router {
+type AuthRouterDeps = {
+  auth: AuthService;
+  passwordReset: PasswordReset;
+  emailVerification: EmailVerification;
+  background: Background;
+  limits: RateLimitDeps;
+};
+
+export function authRouter({
+  auth,
+  passwordReset,
+  emailVerification,
+  background,
+  limits,
+}: AuthRouterDeps): express.Router {
   const router = express.Router();
 
   // Rate limits from the PRD. Per IP, every request counts (even a 400).
@@ -34,11 +57,26 @@ export function authRouter(auth: AuthService, limits: RateLimitDeps): express.Ro
   const refreshPerIp = rateLimit(limits, { name: "refresh-ip", limit: 30, windowSeconds: 60, key: clientIp });
   // Failed logins per account, whichever IPs they come from.
   const loginFailuresPerEmail = createLimiter(limits, { name: "login-email", limit: 5, windowSeconds: 15 * 60 });
+  const HOUR = 60 * 60;
+  const forgotPerIp = rateLimit(limits, { name: "forgot-password-ip", limit: 10, windowSeconds: HOUR, key: clientIp });
+  // So nobody can fill someone's mailbox with reset emails.
+  const forgotPerEmail = createLimiter(limits, { name: "forgot-password-email", limit: 3, windowSeconds: HOUR });
+  const resetPerIp = rateLimit(limits, { name: "reset-password-ip", limit: 20, windowSeconds: HOUR, key: clientIp });
+  const verifyPerIp = rateLimit(limits, { name: "verify-email-ip", limit: 20, windowSeconds: HOUR, key: clientIp });
+  const resendPerUser = rateLimit(limits, {
+    name: "resend-verification-user",
+    limit: 3,
+    windowSeconds: HOUR,
+    key: (req) => String(userIdOf(req)),
+  });
 
   // Sign-up logs you in: it returns an access token straight away.
   router.post("/auth/signup", signupPerIp, async (req, res) => {
     const result = await auth.signUp(parse(signupSchema, req.body));
     sendAuthResult(res.location("/v1/me"), 201, result);
+    // After the response, so signing up neither waits for the email nor fails
+    // with it. If it's lost, the banner in the app offers a new one.
+    background.run("send a verification email", () => emailVerification.sendLink(result.user.id));
   });
 
   router.post("/auth/login", loginPerIp, async (req, res) => {
@@ -78,6 +116,45 @@ export function authRouter(auth: AuthService, limits: RateLimitDeps): express.Ro
     await auth.logOut(readCookie(req.headers.cookie, REFRESH_COOKIE));
     clearRefreshCookie(res);
     res.status(204).end();
+  });
+
+  // The same answer, just as fast, whether or not the email has an account.
+  // So: respond first, and only then look the email up. The limit counts
+  // unknown emails too, so a 429 gives nothing away either.
+  router.post("/auth/forgot-password", forgotPerIp, async (req, res) => {
+    const { email } = parse(forgotPasswordSchema, req.body);
+    const attempt = await forgotPerEmail.hit(emailKey(email));
+    if (!attempt.allowed) throw rateLimited(res, attempt.retryAfterSeconds);
+
+    res.status(202).json({ message: "If this email has an account, a reset link is on its way" });
+    background.run("send a password reset email", () => passwordReset.sendLink(email));
+  });
+
+  // The token from the email is the credential. This doesn't log you in: the
+  // new password then has to work on the login form.
+  router.post("/auth/reset-password", resetPerIp, async (req, res) => {
+    // Checks the password rules too, so a refused password doesn't use the
+    // link up.
+    const { email } = await passwordReset.reset(parse(resetPasswordSchema, req.body));
+    // Whoever forgot a password probably typed a few wrong ones first. Those
+    // shouldn't lock them out of the new one.
+    await loginFailuresPerEmail.reset(emailKey(email));
+    res.status(204).end();
+  });
+
+  // The token from the email is the credential, so this works logged out and in
+  // another browser. It doesn't log you in.
+  router.post("/auth/verify-email", verifyPerIp, async (req, res) => {
+    await emailVerification.verify(parse(verifyEmailSchema, req.body).token);
+    res.status(204).end();
+  });
+
+  // 202: the email goes out after the response. The same answer if the address
+  // is already confirmed; then nothing is sent.
+  router.post("/auth/resend-verification", requireAuth(auth), resendPerUser, async (req, res) => {
+    const userId = userIdOf(req);
+    res.status(202).json({ message: "If your address isn't confirmed yet, a new link is on its way" });
+    background.run("send a verification email", () => emailVerification.sendLink(userId));
   });
 
   router.get("/me", requireAuth(auth), async (req, res) => {

@@ -1,5 +1,5 @@
 import express from "express";
-import { requireAuth, userIdOf } from "../auth/middleware.js";
+import { requireAuth, requireVerifiedEmail, userIdOf } from "../auth/middleware.js";
 import type { AuthService } from "../auth/service.js";
 import type { LiveUpdates } from "../live.js";
 import { rateLimit, type RateLimitDeps } from "../rate-limit.js";
@@ -41,9 +41,11 @@ export function eventsRouter({
   const createSchema = createEventSchema(now);
   const editSchema = editEventSchema(now);
 
-  // Any logged-in user can organize. The organizer is whoever the access
-  // token says, never a field in the body. 429 RATE_LIMITED after 10 an hour.
-  router.post("/events", requireAuth(auth), createPerUser, async (req, res) => {
+  // Anyone with a confirmed email address can organize. The organizer is
+  // whoever the access token says, never a field in the body. The checks, in
+  // order: 401, 429 RATE_LIMITED after 10 an hour (every request counts), 403
+  // EMAIL_NOT_VERIFIED, 400.
+  router.post("/events", requireAuth(auth), createPerUser, requireVerifiedEmail(auth), async (req, res) => {
     const input = parse(createSchema, req.body);
     const event = await events.create(userIdOf(req), input);
     // 201 Created + Location: where the new resource lives.

@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { lockActiveUser } from "../auth/active-user.js";
 import { AppError } from "../errors.js";
 import { cursorKeySchema, type CursorKey } from "../events/schemas.js";
 import { eventNotFound } from "../events/service.js";
@@ -218,7 +219,7 @@ export const IDEMPOTENCY_KEY_TTL_HOURS = 24;
 
 export type BookingsService = {
   // Book one seat of eventId for userId, at most once per idempotency key.
-  // Throws AppError 404 EVENT_NOT_FOUND, 409 EVENT_CANCELLED /
+  // Throws AppError 401 (account deleted), 404 EVENT_NOT_FOUND, 409 EVENT_CANCELLED /
   // EVENT_STARTED / ALREADY_BOOKED / EVENT_FULL, 422 IDEMPOTENCY_KEY_REUSED.
   book(userId: number, eventId: number, idempotency: IdempotencyKey): Promise<BookResult>;
   // The booking if it exists AND belongs to userId; otherwise null.
@@ -349,7 +350,11 @@ export function createBookingsService({
       // would otherwise decide seat is always null.)
       let seat = null as LiveUpdate | null;
       const result = await withTransaction(db, async (client): Promise<BookResult> => {
-        // Step 0: the key first, so a concurrent repeat waits on it.
+        // Before anything else: 401 if the account has been deleted, and it
+        // can't be deleted until we are done.
+        await lockActiveUser(client, userId);
+
+        // Step 0: the key before the seat, so a concurrent repeat waits on it.
         const replay = await claimKey(client, userId, idempotency);
         // A repeat: answer as the first time, book nothing. Even if that
         // booking has been cancelled since: the stored answer is the answer

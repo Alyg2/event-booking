@@ -81,7 +81,7 @@ export function EditEventPage({ id, user, sessionChecked }: Props) {
       <div className="page-heading">
         <h1>Edit event</h1>
         <p className="muted">
-          People who booked see "Updated" on their booking if you change the time or place.{" "}
+          If you change the time or place, people who booked get an email and see "Updated" on their booking.{" "}
           <Link to="/my-events">Back to my events</Link>
         </p>
       </div>

@@ -14,7 +14,14 @@ describe("POST /v1/auth/signup", () => {
     expect(res.status).toBe(201);
     expect(res.headers.location).toBe("/v1/me");
     expect(res.body).toEqual({
-      user: { id: expect.any(Number), email: "aly@example.com", displayName: "Aly", createdAt: expect.any(String) },
+      user: {
+        id: expect.any(Number),
+        email: "aly@example.com",
+        displayName: "Aly",
+        emailVerified: false,
+        isDemo: false,
+        createdAt: expect.any(String),
+      },
       accessToken: expect.any(String),
     });
     expect(new Date(res.body.user.createdAt).toISOString()).toBe(res.body.user.createdAt);
@@ -109,7 +116,7 @@ describe("GET /v1/me", () => {
     const res = await request(app).get("/v1/me").set("Authorization", `Bearer ${accessToken}`);
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ id: user.id, email: user.email, displayName: "Sam", createdAt: user.createdAt });
+    expect(res.body).toEqual({ id: user.id, email: user.email, displayName: "Sam", emailVerified: true, isDemo: false, createdAt: user.createdAt });
   });
 
   it("returns 401 without a token", async () => {

@@ -3682,3 +3682,442 @@ and a script that shows four things happening.
 16. Why not `docker compose --profile lb down` to stop the demo? *It would
     also stop and remove the Postgres and Redis containers; we only stop
     and remove the demo containers.*
+
+---
+
+# After v1: issues 023 to 029
+
+Built on the `more-features` branch, at Aly's request, one fresh agent per
+issue. Same rule as before: read an entry, then answer its questions without
+looking.
+
+---
+
+## 023 Keep-alive
+
+### What was built
+
+- `.github/workflows/keep-alive.yml`: every 10 minutes GitHub calls the live
+  site, because Render's free server falls asleep after 15 idle minutes and
+  then takes about a minute to wake. The address is the repository variable
+  `APP_URL`; until it is set, the job says so and succeeds.
+- `api/src/health.ts`: a second health endpoint, `GET /v1/health/live`. It
+  answers 200 without touching Postgres or Redis. `GET /v1/health` is
+  unchanged.
+
+### Why it doesn't call `/v1/health`
+
+`/v1/health` runs a query. Neon's free database sleeps after 5 idle minutes
+and gets 100 CU-hours a month, which is 400 hours at its smallest size. A
+month has about 730. Render also polls its health check path every few
+seconds while the server is awake, so a server that never sleeps would mean a
+database that never sleeps, and Neon would suspend it around day 17.
+
+### Concepts, with examples
+
+- **Liveness vs readiness.** "Is the process running?" and "can it do useful
+  work?" are different questions. A platform that restarts servers should ask
+  the first: restarting ours doesn't fix a database that is down.
+- **Capacity arithmetic.** Render gives 750 free hours, so one always-on
+  server fits in a 730-hour month. Neon's 400 hours don't.
+- **Retry only what waiting can fix.** A 503 or a timeout may recover, so it
+  is retried. A 404 won't, so it fails at once.
+- **Least privilege.** The job's GitHub token has no permissions at all.
+
+### Interview lines
+
+- "My keep-alive calls a liveness endpoint that never touches the database,
+  because pinging the normal health check would have used up Neon's free
+  hours."
+- "The platform checks liveness, not readiness: restarting my server can't
+  fix someone else's outage."
+- "GitHub schedules are best effort. Fine for a demo; for a real product I'd
+  pay for an always-on server."
+
+### Explain-back questions
+
+1. Why not ping `/v1/health`? *It queries Postgres, which would keep Neon
+   awake: about 182 CU-hours against 100 free.*
+2. Why must Render's health check path change too? *Render polls it every few
+   seconds, so it would keep Neon awake by itself.*
+3. Why every 10 minutes? *Render sleeps after 15, which leaves room for a
+   late run.*
+4. Why does the job succeed when `APP_URL` isn't set? *Otherwise GitHub would
+   send a failure email every 10 minutes before setup is done.*
+5. How does the test prove the database isn't touched? *A pool only connects
+   on its first query, and the pool still has 0 connections afterwards.*
+
+---
+
+## 024 Email module
+
+### What was built
+
+- `api/src/email/sender.ts`: the interface. One method, `send({ to, subject,
+  text })`. It resolves when the email was handed over (or skipped on
+  purpose) and throws when it failed. The caller decides what to do then.
+- `brevo.ts`: really sends, with plain `fetch` to Brevo's HTTPS API. Has a
+  10 s timeout and skips reserved domains such as `example.com`.
+- `folder.ts`: development and the browser tests. Each email becomes a file.
+- `create.ts`: picks Brevo, the folder, or "off" once at startup.
+- `html.ts`: makes the HTML part from the plain text, escaping everything.
+- `config.ts`: `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FILE_DIR`, `APP_URL`,
+  checked together.
+
+### Concepts, with examples
+
+- **Interface and dependency injection.** The app knows only "send this".
+  Production plugs in Brevo, development a folder, tests a fake that keeps
+  emails in an array. Changing provider means one new file.
+- **Fail fast.** A Brevo key without a sender address stops the server at
+  startup, not weeks later when somebody needs a password reset.
+- **Graceful degradation.** With no email settings at all, the app still runs
+  and warns once.
+- **Host header attack.** Links are built from `APP_URL`, never from the
+  request. Otherwise an attacker could ask for *your* reset link with *their*
+  host in the request, and the email would point at their site.
+- **Output escaping and header injection.** An event title can't become HTML,
+  and a line break in it can't add a header such as `Bcc:`.
+- **Sender reputation.** Mail to `example.com` always bounces, and many
+  bounces get a sender treated as a spammer, so we never send there.
+
+### Interview lines
+
+- "Email sits behind a one-method interface, so changing provider means one
+  new file, and tests never touch the network."
+- "I use the provider's HTTPS API because Render's free tier blocks the SMTP
+  ports."
+- "Email errors contain only a status, because the provider's answer can
+  quote the address or the text, and the text may hold a reset link."
+- "Without a domain I can't set up SPF, DKIM and DMARC, so mail may land in
+  spam. That's the first thing I'd fix in a real product."
+
+### Explain-back questions
+
+1. Why not build links from `req.headers.host`? *The client controls it, so
+   an attacker could point the link at their own site.*
+2. Why does development write files instead of printing emails? *Emails
+   contain tokens, and we never log tokens.*
+3. Why skip `example.com`? *Nobody has a mailbox there; bounces hurt our
+   reputation.*
+4. Why check for `appUrl + "/"` and not just `appUrl`? *Otherwise
+   `https://our-site.dev.evil.com` would count as our site.*
+5. Why does `send` throw instead of retrying? *Only the caller knows what is
+   right: attendee emails retry, for a reset the user asks again.*
+
+---
+
+## 025 Forgot password
+
+### What was built
+
+- Migration `0006`: `email_tokens`, one row per user and purpose, holding the
+  SHA-256 of a token, when it expires and when it was used.
+- `api/src/auth/email-tokens.ts`: make a token, use a token.
+- `api/src/auth/password-reset.ts`: email the link; set the new password and
+  end every session.
+- `api/src/background.ts`: work that goes on after the response was sent. It
+  logs failures and never crashes the server; shutdown waits for it.
+- `POST /v1/auth/forgot-password` and `POST /v1/auth/reset-password`.
+- Screens `/forgot-password` and `/reset-password`.
+- **Changed in your core code** (`auth/service.ts`): login and refresh now
+  lock the user's row for a moment. See "Row locks" below.
+
+### Concepts, with examples
+
+- **Hashed single-use token.** The email holds the secret, the database only
+  its fingerprint, so a leaked database gives no working links.
+- **Atomic check-and-set.** One `UPDATE ... WHERE used_at IS NULL AND
+  expires_at > now()` both checks and uses the token, in the same transaction
+  as the password change. Two clicks at once: the second waits for the row
+  lock, sees it used, and gets a 400.
+- **User enumeration.** "No account with this email" would tell an attacker
+  who has an account. So the answer is always the same, and it is sent
+  *before* the lookup, so its speed says nothing either.
+- **Row locks.** Imagine a thief logging in at the exact moment you reset.
+  The reset ends every session it can see, but the thief's isn't there yet.
+  Now both take turns on the user's row (`FOR SHARE` against `UPDATE`): the
+  login either finishes first and is ended, or comes second and finds the
+  password changed.
+- **URL fragment.** The token comes after `#`, the part of an address that
+  browsers never send to a server, so it can't end up in an access log.
+
+### Interview lines
+
+- "The response goes out before I look up the email, so neither the text nor
+  the timing reveals who has an account."
+- "A reset ends every session, including one being created at that moment. I
+  reproduced that race in a test, then fixed it with a row lock."
+- "Each user has room for one reset token, so the newest link always replaces
+  the older one."
+
+### Explain-back questions
+
+1. Why is SHA-256 enough for the token but not for a password? *The token is
+   256 random bits; passwords can be guessed.*
+2. Why hash the new password before the transaction? *bcrypt takes about
+   60 ms, too long to hold row locks.*
+3. Why revoke tokens that were already rotated? *The grace window lets them
+   buy an access token for 10 more seconds.*
+4. Why does an unknown email count towards the rate limit? *Otherwise a 429
+   would show that the account exists.*
+5. Why can a thief still act for up to 15 minutes after a reset? *Access
+   tokens are stateless; we don't check the database for each one.*
+
+---
+
+## 026 Email verification
+
+### What was built
+
+- Migration `0007`: `users.email_verified_at`. Existing users are marked
+  verified, because they joined under the old rules.
+- `api/src/auth/email-verification.ts`: email the link, confirm the address.
+- `POST /v1/auth/verify-email` and `POST /v1/auth/resend-verification`.
+- `requireVerifiedEmail` in `auth/middleware.ts`, used by `POST /v1/events`.
+- A banner with "Resend email", and the `/verify-email` screen.
+
+### The decision: what can an unverified user do?
+
+They can browse, log in, book, cancel and manage their account. They can't
+create events, and they get no emails about their bookings.
+
+Publishing puts content in front of everyone and makes the app email other
+people, so it needs a real address behind it. Booking is what visitors come
+for, and a wrong address there mostly hurts the person who typed it. Asking
+for an inbox round-trip first would cost more than it protects.
+
+### Concepts, with examples
+
+- **Authentication vs authorization.** Being logged in says who you are, not
+  what you may do.
+- **Stale claims.** A fact stored inside an access token stays old until the
+  token expires, up to 15 minutes. So this rule is read from the database: it
+  works the second you confirm.
+- **Safe GET.** Opening a link must not change anything. Mail scanners open
+  links to check them, so the page has a button that sends a POST.
+- **Backward-compatible migration.** The column is nullable, so the old code
+  can still sign people up while the new version is being deployed.
+- **Graceful degradation.** Sign-up answers first and emails afterwards, so
+  it works even when the email provider is down.
+
+### Interview lines
+
+- "I block publishing, not booking: publishing affects everyone, a wrong
+  address on a booking mostly hurts the booker."
+- "The check costs one primary-key lookup per created event, and works the
+  second you confirm."
+- "The browser tests verify through the real email, with no back door in the
+  API."
+
+### Explain-back questions
+
+1. Why not put `emailVerified` in the access token? *It would be out of date
+   for up to 15 minutes.*
+2. Why does a password reset verify the address too? *Both links prove access
+   to the mailbox.*
+3. What happens to someone who signs up between the migration and the deploy?
+   *They're unverified and can press Resend.*
+4. Why is there no race between the check and creating the event? *An address
+   never becomes unverified again.*
+5. Why does an older link stop working after Resend? *There's one row per
+   user and purpose, and the new token overwrites it.*
+
+---
+
+## 027 Search and filter
+
+### What was built
+
+- `GET /v1/events?q=`: every word must appear, in any case, in the title,
+  description or location. It combines with the dates and the paging that
+  were already there.
+- `web/src/search.ts`: filters to URL, URL to filters, and the viewer's days
+  to the instants the API wants.
+- A search form on the home page: text, From, To, Search, Clear.
+- `navigate()` and `useAddress()` now know the query string, not only the
+  path.
+
+### Concepts, with examples
+
+- **Wildcards vs SQL injection.** The `$1` parameter stops text from becoming
+  SQL. But inside the value, `%` still means "anything" to `ILIKE`, so
+  searching for `100%` needs escaping too. Two different problems.
+- **Why no index helps.** A normal (B-tree) index is sorted from the first
+  letter, like a phone book. It can't find "everyone with *ann* in the middle
+  of the name". The next step would be a trigram index (`pg_trgm`), then
+  full-text search. A few thousand events don't need either.
+- **When not to cache.** A cache helps when people ask the same question.
+  Every search text is a new question, and random ones could fill Redis, so
+  searches go straight to Postgres.
+- **The URL is the source of truth.** The form only changes the URL, and the
+  page shows what the URL says. So sharing, reload and Back work for free.
+- **Answers out of order.** You search "jazz", then "blues", and the answer
+  for "jazz" arrives last. Starting "blues" marked it as old, so it's ignored.
+- **Calendar days aren't 24 hours.** When the clocks change, a day has 23 or
+  25. So "until the 12th" means "before the next local midnight".
+
+### Interview lines
+
+- "Search is `ILIKE` on purpose: at a few thousand events a scan is fine, and
+  I know the next step is a trigram index."
+- "The filters live in the URL, so a search can be shared and Back works."
+- "The API only accepts instants. The browser turns the viewer's days into
+  instants, because only it knows the timezone."
+
+### Explain-back questions
+
+1. Why escape `%` if the query is parameterised? *Parameters prevent
+   injection, but `%` is still a wildcard to `ILIKE`.*
+2. Why does the cursor contain the search text? *So a cursor from one search
+   is refused in another, instead of silently skipping events.*
+3. Why is "to 12 January" sent as midnight on the 13th? *`to` is exclusive,
+   so the whole 12th is included.*
+4. Why is "now" worked out once per search? *Otherwise page 2 would have a
+   different filter, and its cursor would be refused.*
+5. Why send no dates when neither is set? *The API's own "upcoming" list is
+   used, and everyone shares its cached copy.*
+
+---
+
+## 028 Emails to attendees
+
+### What was built
+
+- Migration `0008`: `email_outbox`. One row means "this person still has to be
+  told about this event". No address and no text in it.
+- `api/src/email/outbox.ts`: `queueEventEmails` writes the rows, and a worker
+  sends them.
+- `api/src/email/event-emails.ts`: the wording.
+- `events/service.ts`: cancel and edit are still one conditional `UPDATE`,
+  now in a transaction together with the outbox rows.
+
+### How it works, with an example
+
+You move your event to another room. One transaction changes the event *and*
+writes a row for each attendee, due in a minute. After the commit the worker
+is woken. It takes a row, writes the email from the event as it is now, sends
+it, and deletes the row. If you fix a typo in the room thirty seconds later,
+the waiting rows are replaced, so people get one email, not two.
+
+### Concepts
+
+- **Transactional outbox.** Postgres and Brevo can't share a transaction. So
+  the *intention* to send commits together with the change. Sending right
+  after the commit instead would lose the emails if the server stopped in
+  between, and sending before it could announce a change that never happened.
+- **At-least-once delivery.** If the server dies after sending but before
+  deleting the row, that one email goes out twice. Exactly-once isn't possible
+  across two systems; a rare duplicate beats a missing "it's cancelled".
+- **A lease with `SKIP LOCKED`.** A worker takes a row by moving its due time
+  one minute ahead. Others skip it, no transaction stays open during the HTTP
+  call, and if the worker dies the row is simply due again.
+- **Backoff.** After a failure, wait 1 minute, then 10, 1 hour, 6 hours and
+  24, then give up. The last ones are for the day Brevo's 300 emails run out.
+- **No polling.** One timer, and only while something is waiting. Asking an
+  empty table every few seconds would keep Neon awake all month (023).
+
+### Interview lines
+
+- "Postgres and the email provider can't share a transaction, so I commit the
+  intention to send together with the change."
+- "Exactly-once isn't possible across two systems. I chose a rare duplicate
+  over a missing cancellation."
+- "The `UPDATE` holds the event's row lock, which every booking needs too, so
+  the list of attendees is exact."
+- "The email is written when it is sent, so it's never out of date."
+
+### Explain-back questions
+
+1. Why not send right after the commit? *A restart in between loses the
+   emails.*
+2. Why not a message queue? *Writing to Postgres and to a queue is again two
+   systems, the same problem.*
+3. What does `SKIP LOCKED` do? *Skips rows another worker is taking, instead
+   of waiting for them.*
+4. Why replace waiting rows instead of updating them? *A worker finishing the
+   old row would delete the newer message.*
+5. Why don't password-reset emails use the outbox? *They contain a token, and
+   we store only its hash.*
+
+---
+
+## 029 Account page
+
+### What was built
+
+- `/account`: change your name, change your password, delete your account.
+- Migration `0009`: `users.deleted_at`.
+- `api/src/auth/account.ts` (the three actions), `erase-account.ts` (what
+  deleting does), `active-user.ts` (the lock that booking and creating events
+  take first).
+- **Changed in your core code**: `book()` in `bookings/service.ts` now locks
+  the user's row before the idempotency key. The booking gate itself is the
+  same.
+
+### The decision: what does deleting do?
+
+- Upcoming events are cancelled and attendees get an email, because nobody
+  would be left to run them. Past events stay, by "Deleted user".
+- Upcoming bookings are cancelled and the seats freed. Past ones stay.
+- Email, name and password are overwritten. The address can sign up again.
+
+The row itself stays, because events and bookings point at it. Deleting it
+with a cascade would silently delete other people's bookings.
+
+### Concepts, with examples
+
+- **Anonymise instead of delete.** The history stays, the person goes.
+- **A check that is also a lock.** You delete your account in one tab and book
+  in another. Asking "is this account active?" with `FOR SHARE` keeps the
+  answer true until the booking commits. So the booking either commits first
+  and gets cancelled by the deletion, or finds no active user and gets a 401.
+- **Lock ordering.** Two people going through two doors in opposite order can
+  block each other forever: a deadlock. If everyone uses the same order, they
+  queue. Here: email tokens, then the user, then events by id, then the user's
+  final change.
+- **Lock strength.** `FOR NO KEY UPDATE` lets through the weak lock Postgres
+  takes when a new row points at this user; `FOR UPDATE` doesn't. An organizer
+  cancelling an event needs that weak lock to queue your email, while you wait
+  for that same event.
+- **Slow work outside the transaction.** bcrypt runs first; inside, we check
+  that the password hash is still the one we compared.
+
+### Interview lines
+
+- "Deleting an account is one transaction: cancel, free seats, queue emails,
+  erase. All or nothing."
+- "I proved the lock order by breaking each rule and watching a test fail."
+- "A wrong password here is 403, not 401, because our web app treats 401 as an
+  expired token."
+
+### Explain-back questions
+
+1. Why not `ON DELETE CASCADE`? *It would silently delete other people's
+   bookings.*
+2. Why does booking lock the user before inserting the idempotency key? *The
+   insert takes a weak lock on the user; strengthening it while a deletion
+   waits is a deadlock.*
+3. Why is the email overwritten last? *It's a unique column, so it needs the
+   strongest lock.*
+4. Why lock events in the order of their ids? *Two deletions sharing events
+   then queue instead of waiting for each other.*
+5. Why can't the demo account be changed or deleted? *Its login is published:
+   one visitor would lock everyone else out until the nightly reset.*
+
+---
+
+## QA pass over 023 to 029
+
+Every flow was tried in Chrome as a first-time visitor at 1280 and 375 px,
+against a throwaway database, reading the emails too. One bug found:
+
+- An event cancelled *while you were looking at it* said "This event has been
+  cancelled" and "You're booked. See you there!" at the same time. The second
+  message was left over from booking. It is now hidden once the event is
+  cancelled (`web/src/pages/EventPage.tsx`), with a browser test.
+
+**Concept: derived vs leftover state.** The live update changed the event, but
+the message was a separate piece of state that nobody told. Working out what
+to show from the current event, instead of remembering it, prevents this whole
+kind of bug.

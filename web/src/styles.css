@@ -199,6 +199,12 @@ a:hover {
     text-align: right;
   }
 
+  /* Easier to hit with a finger. */
+  .nav-user a {
+    display: inline-block;
+    padding: 0.3rem 0;
+  }
+
   .site-header-inner {
     gap: 0.4rem 0.25rem;
   }
@@ -274,12 +280,44 @@ main > * {
   scroll-margin-top: 1rem;
 }
 
+/* The home page's heading gets focus from code after a search. It isn't a
+   control, so it needs no ring. */
+.section-heading:focus {
+  outline: none;
+}
+
 .notice {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem 1rem;
   margin-bottom: 1.5rem;
+}
+
+/* "Confirm your email address": a to-do, not an error, so not red. */
+.verify-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  margin-bottom: 1.5rem;
+  padding: 0.7rem 0.9rem;
+  background: var(--warning-tint);
+  border-left: 4px solid var(--warning);
+  border-radius: var(--radius-small);
+}
+
+/* Long email addresses wrap instead of widening the page. */
+.verify-banner p {
+  flex: 1 1 18rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The answer to "Resend email" gets a row of its own. */
+.verify-banner > [role] {
+  flex-basis: 100%;
 }
 
 .page-heading {
@@ -447,6 +485,60 @@ textarea:focus-visible {
   outline-offset: 0;
 }
 
+/* The home page's search: one row, or on a narrow screen the text, the two
+   dates and the buttons below each other. */
+.search-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem 0.75rem;
+  margin-bottom: 1.25rem;
+  padding: 1rem;
+}
+
+.search-text,
+.search-actions {
+  grid-column: 1 / -1;
+}
+
+.search-actions {
+  display: flex;
+  gap: 0.75rem;
+}
+
+.search-actions .button-primary {
+  flex: 1;
+}
+
+/* Browsers draw date inputs a little taller, which would push the labels in
+   the row out of line. */
+.search-form input {
+  height: 2.75rem;
+}
+
+/* A very small phone: two dates next to each other don't fit. */
+@media (max-width: 22rem) {
+  .search-form label {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 56rem) {
+  .search-form {
+    grid-template-columns: minmax(0, 1fr) 11rem 11rem auto;
+    align-items: end;
+    padding: 1.25rem;
+  }
+
+  .search-text,
+  .search-actions {
+    grid-column: auto;
+  }
+}
+
+.search-outcome {
+  margin-bottom: 1rem;
+}
+
 .auth-forms {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
@@ -458,6 +550,10 @@ textarea:focus-visible {
   width: 100%;
   max-width: 54rem;
   margin: 0 auto;
+}
+
+.auth-page-narrow {
+  max-width: 28rem;
 }
 
 .password-hint {
@@ -474,6 +570,23 @@ textarea:focus-visible {
 
 .password-hint-good {
   border-color: var(--brand);
+}
+
+/* ---- Your account ---- */
+.account-email {
+  overflow-wrap: anywhere;
+}
+
+.account-forms {
+  display: grid;
+  gap: 1.5rem;
+}
+
+.account-forms ul {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.6rem 0 0;
+  padding-left: 1.25rem;
 }
 
 /* ---- Messages: errors, success, loading, empty ---- */
@@ -520,6 +633,9 @@ textarea:focus-visible {
 
 .empty-state {
   display: grid;
+  /* A long email address wraps instead of widening the column. */
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   justify-items: center;
   gap: 0.5rem;
   padding: 3rem 1.25rem;

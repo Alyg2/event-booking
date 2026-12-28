@@ -146,7 +146,7 @@ describe("listEvents", () => {
   it("asks for the first page of /v1/events without a cursor", async () => {
     const { urls, fetchFn } = recordingFetch();
 
-    const result = await listEvents(null, fetchFn);
+    const result = await listEvents({ query: {}, cursor: null }, fetchFn);
 
     expect(urls).toEqual(["/v1/events"]);
     expect(result).toEqual({ ok: true, status: 200, data: { data: [], nextCursor: null } });
@@ -155,10 +155,23 @@ describe("listEvents", () => {
   it("passes the cursor, URL-encoded", async () => {
     const { urls, fetchFn } = recordingFetch();
 
-    await listEvents("ab_c-1", fetchFn);
-    await listEvents("a+b/c=", fetchFn);
+    await listEvents({ query: {}, cursor: "ab_c-1" }, fetchFn);
+    await listEvents({ query: {}, cursor: "a+b/c=" }, fetchFn);
 
     expect(urls).toEqual(["/v1/events?cursor=ab_c-1", "/v1/events?cursor=a%2Bb%2Fc%3D"]);
+  });
+
+  it("adds the search, for the first page and for the next ones", async () => {
+    const { urls, fetchFn } = recordingFetch();
+    const query = { q: "rock & roll", from: "2027-01-09T23:00:00.000Z", to: "2027-01-12T23:00:00.000Z" };
+
+    await listEvents({ query, cursor: null }, fetchFn);
+    await listEvents({ query: { q: "jazz" }, cursor: "abc" }, fetchFn);
+
+    expect(urls).toEqual([
+      "/v1/events?q=rock+%26+roll&from=2027-01-09T23%3A00%3A00.000Z&to=2027-01-12T23%3A00%3A00.000Z",
+      "/v1/events?q=jazz&cursor=abc",
+    ]);
   });
 });
 

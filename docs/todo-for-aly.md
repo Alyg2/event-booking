@@ -3,6 +3,28 @@
 Things only you can do (accounts, real secrets, GitHub settings), plus
 decisions I made on my own that you should confirm. Grouped by issue.
 
+## After merging `more-features`: do this first
+
+Read the `more-features` entries at the end of `docs/build-log.md` before you
+merge. 025 and 029 changed login, refresh and booking, which you must be able
+to explain. After the deploy is live, in this order (your live address is
+`https://<your-service>.onrender.com`):
+
+1. **Render logs** say `email is on: Brevo` (024 step 7).
+2. **Sign up on the live site** with a real inbox, open the email, confirm, and
+   create an event (026). Then try **Forgot password?** (025). Look in spam.
+   Until email works, new accounts can't create events. The nightly reset
+   deletes this account again.
+3. Open `/v1/health/live`, **then** change Render's **Health Check Path** to
+   `/v1/health/live` (023 steps 1 and 2).
+4. **Then** add the GitHub *variable* `APP_URL` and run the "Keep the site
+   awake" workflow once (023 steps 3 and 4). Not before step 3: it would keep
+   the Neon database awake and use up its free hours.
+5. **On your computer**: add the two lines from 024 step 10 to `.env`, and run
+   `npm run migrate -w api` once (four new migrations).
+6. Read the "Decisions to confirm" lists of 024 to 029 and tell me what you
+   want changed.
+
 ## Start here: top priorities
 
 In this order. The details are in the issue sections below.
@@ -18,7 +40,7 @@ In this order. The details are in the issue sections below.
    in `docs/prd.md`. Tell me any you want changed.
 3. **Accounts and secrets for the deploy** (issue 004, steps 1 to 6): Neon,
    Upstash, a production `JWT_SECRET`, Render (auto-deploy off, health check
-   `/v1/health`), and the four GitHub secrets. Do these *before* merging, or
+   `/v1/health/live`), and the four GitHub secrets. Do these *before* merging, or
    the `deploy` job on `main` fails.
 4. **Merge `build-all` into `main`** through a PR (004 step 7), check the
    live site (004 step 8), then run the nightly reset once by hand and try
@@ -61,7 +83,9 @@ These steps need your accounts. Do them in this order, **before** merging to
      the Upstash URL, `JWT_SECRET` = the value from step 3,
      `TRUST_PROXY_HOPS` = `1`. Don't set `PORT` (Render sets it) or
      `WEB_DIST_DIR` (the image sets it).
-   - Advanced → **Health Check Path**: `/v1/health`.
+   - Advanced → **Health Check Path**: `/v1/health/live`, not `/v1/health`
+     (see 023 below for why). If the service already runs a version without
+     that address, follow the order in 023 instead.
    - Advanced → **Auto-Deploy**: **Off**. Only CI deploys, so migrations
      always run first.
    - Create it. Render does one first deploy right away; that's fine.
@@ -537,3 +561,238 @@ Decisions to confirm:
 - `GET /v1/health` now includes `instance`, also in production (Render's
   container id there unless you set `INSTANCE_ID`). It reveals only an
   opaque container id; say if you'd rather hide it in production.
+
+## 023 Keep-alive
+
+Do these in this order, **after** `more-features` is merged and the deploy is
+live. The order matters: Render would see a 404 and treat the server as
+broken if you changed the path before the new version is running.
+
+1. Open `https://<your-service>.onrender.com/v1/health/live`. It should show
+   `{"status":"ok", ...}`.
+2. **Render → your service → Settings → Health Check Path**: change
+   `/v1/health` to `/v1/health/live` and save.
+3. **GitHub → the repo → Settings → Secrets and variables → Actions →
+   Variables tab → New repository variable**: name `APP_URL`, value
+   `https://<your-service>.onrender.com`. A *variable*, not a secret: the
+   address is public.
+4. **Actions tab → Keep the site awake → Run workflow** (on `main`). The log
+   should end with "The site is awake."
+
+Why both settings matter: `APP_URL` keeps Render awake. The health check path
+lets the Neon database sleep. Render polls that path every few seconds, and
+`/v1/health` queries Neon, so setting only `APP_URL` would keep Neon awake all
+month (about 182 CU-hours against 100 free) and Neon would suspend the
+database part-way through.
+
+Good to know:
+
+- Render's 750 free hours cover one always-on service. A second free service
+  in the same Render workspace shares those hours, and both would stop when
+  they run out.
+- GitHub Actions minutes are free without limit only for a **public**
+  repository. In a private one each run counts as a whole minute, about 4,400 a month
+  against 2,000 free, so don't set `APP_URL` while the repo is private.
+- If GitHub emails that the schedule was disabled (60 days without activity in
+  the repo), press **Enable workflow** in the Actions tab.
+- To stop it, delete the `APP_URL` variable.
+
+## 024 Sending email
+
+**Steps 1 to 6 are done (28 Dec 2026):** the sender is verified, the IP
+blocking is off, and the three variables are saved in Render. They take effect
+with the next deploy, i.e. when `more-features` is merged. What's left: steps
+7 to 9 after that deploy, and step 10 on your computer. The done steps stay
+here in case you ever have to repeat them.
+
+**In Brevo** (done)
+
+1. ✅ **Sign up** at https://www.brevo.com, on the **Free** plan (300 emails a
+   day). Confirm your address with the email they send. They may ask for a
+   name, a postal address or a phone number, and may review a new account
+   before it can send.
+2. ✅ **Add the sender.** Open the account menu (top right) → **Settings** →
+   **Senders** (it may be called "Senders, domains & dedicated IPs") → **Add a
+   sender**. Name: `Event booking`. Email: `<an address you can read>`. People
+   who get our emails may see it, so use one you don't mind showing.
+3. ✅ **Verify it**: Brevo emails a code to that address; type it in. The sender
+   should then show as **verified**. If you signed up with the same address, it
+   may already be there and verified. Ignore any suggestion to "authenticate a
+   domain": that needs a domain you own.
+4. ✅ **Create the API key.** Account menu → **Settings** → **SMTP & API** →
+   **API keys** → **Generate a new API key**, name it `event-booking`. Copy it
+   now, because it's shown only once. Take the *API key*, not the *SMTP key*:
+   they are different and the SMTP one won't work here.
+5. ✅ **Turn off the blocking of unknown IP addresses.** Account menu →
+   **Settings** → **Security** → **Authorized IPs** → deactivate the blocking
+   for API keys. Why: Brevo can refuse calls from addresses it hasn't seen,
+   and a free Render server has no fixed outgoing address, so email would work
+   one day and fail the next. The cost: anyone who steals the key can use it
+   from anywhere, so keep it only in Render.
+
+**In Render** (done; not GitHub: only the running server sends email)
+
+6. ✅ Your service → **Environment** → add these three together, then save and let
+   Render deploy. Together, because the server refuses to start with a key but
+   no `EMAIL_FROM` or `APP_URL` (the old version keeps running if that
+   happens).
+   - `BREVO_API_KEY` = the key from step 4
+   - `EMAIL_FROM` = the address you verified in step 2, exactly
+   - `APP_URL` = `https://<your-service>.onrender.com`
+
+   Don't set `EMAIL_FILE_DIR` there. This `APP_URL` has the same value as the
+   GitHub variable from 023, but GitHub and Render don't share settings, so it
+   has to be in both.
+
+**Check it works** (after the deploy)
+
+7. Render → **Logs**: at startup it should say `email is on: Brevo`. If it says
+   `email is off`, the key isn't set.
+8. On the live site use **Forgot password?** (issue 025) with an account whose
+   address is a real inbox of yours. The demo account never gets email: its
+   address is at `example.com`, which nobody owns, so we skip it.
+9. Nothing arrived? Look in **spam** first. Then look for `Email not sent` in
+   Render's logs:
+   - `Brevo answered 401`: wrong key, or the IP blocking of step 5 is still on.
+   - `Brevo answered 400`: probably `EMAIL_FROM` isn't the verified sender.
+   - `Brevo answered 403`: probably the account isn't allowed to send yet;
+     look for a message in Brevo.
+   - `could not reach Brevo`: a network problem or a timeout; try again.
+
+   No such line? Then Brevo accepted it: open **Transactional** → **Logs** in
+   Brevo to see what happened next.
+
+**What to expect**
+
+- Mail may land in **spam**, and if your sender is a gmail.com, hotmail.com or
+  similar address, Brevo may replace the From address with one of its own.
+  Mailbox providers want proof that the sender owns the domain, and you can't
+  prove that for gmail.com. Only owning a domain fixes it.
+- Check that a link in a received email starts with your own site's address.
+  If it goes through another address first, Brevo's **click tracking** is
+  rewriting it. Look for a tracking setting for transactional emails and turn
+  it off: reset links are private.
+- If the key ever leaks (e.g. pasted in a chat), delete it in Brevo and create
+  a new one.
+
+**On your computer**
+
+10. Add these two lines to your own `.env`. Emails then become text files in
+    `api/.emails/` instead of being sent. Without them the app still runs, with
+    email off.
+
+    ```
+    APP_URL=http://localhost:5173
+    EMAIL_FILE_DIR=.emails
+    ```
+
+Decisions to confirm:
+
+- Only links to our own site are clickable in the HTML part. A web address
+  typed into an event title stays plain text, so a stranger can't get us to
+  send their link as ours. (Some mail apps make any address clickable by
+  themselves; we can't stop that.)
+- Setting both `BREVO_API_KEY` and `EMAIL_FILE_DIR` stops the server at
+  startup, because only one can be meant.
+
+## 025 Forgot password
+
+Nothing to set up beyond 024. On the live site, **until Brevo is set up, the
+page says a link is on its way but nothing is sent**.
+
+1. **Try it** (`npm run migrate -w api` first, for the new table): log in page →
+   **Forgot password?**, then open the newest file in `api/.emails/`. On the
+   live site, after 024, use an account with a real inbox.
+
+Decisions to confirm:
+
+- After a reset, that email's failed-login count is cleared. Otherwise someone
+  who typed five wrong passwords would be refused the new one for up to 15
+  minutes.
+- Logging in and refreshing now briefly lock the user's row, so that a reset
+  can't miss a session that starts at the same moment. This touches your login
+  and refresh code (`api/src/auth/service.ts`): read those comments first.
+- The email doesn't greet people by display name: whoever signed up chose that
+  name, and could use someone else's address to send them their own text.
+- An access token handed out before the reset works for up to 15 more minutes.
+
+## 026 Email verification
+
+Nothing to set up beyond 024. From this version on, **a new account can create
+events only after opening the link in its email**, so do the checks of 024
+(steps 7 to 9) soon after the deploy.
+
+1. **On your computer**: `npm run migrate -w api` (new column), and make sure
+   step 10 of 024 is done. Without `EMAIL_FILE_DIR` there is no link to open,
+   so an account you sign up locally can't create events. Accounts you already
+   have keep working.
+2. **On the live site**: sign up with a real inbox of yours, check the banner,
+   open the email, press the button, and create an event.
+
+Decisions to confirm:
+
+- **Unconfirmed users can do everything except create events.** The reasons
+  are in `docs/design.md`, "Confirming an email address". The stricter
+  alternative (no login before confirming) would put an inbox between a
+  visitor and their first booking.
+- The demo account `demo@example.com` counts as confirmed, so visitors can
+  still try creating events with it.
+- `POST /v1/auth/verify-email` is limited to 20 an hour per IP, like the reset.
+- `npm run demo:lb` confirms its own demo user directly in your local
+  database, because it runs without email.
+
+## 027 Search and filter
+
+Nothing to set up.
+
+Decisions to confirm:
+
+- A search takes at most 10 words (and 100 characters).
+- After a search the page scrolls the form to the top of the window and moves
+  the focus to the heading above it. This closes a phone's keyboard, and tells
+  screen readers where they are.
+- Search isn't rate-limited. If the live site ever gets hammered, that is the
+  first thing to add.
+
+## 028 Emails to attendees
+
+Nothing to set up beyond 024.
+
+1. **On your computer**: `npm run migrate -w api` (new table `email_outbox`).
+   Then book an event with a second, confirmed account, move the event, wait a
+   minute and open the newest file in `api/.emails/`.
+2. **On the live site**, after the deploy: the same with a real inbox of yours
+   as the attendee. The demo account never gets email.
+
+Decisions to confirm:
+
+- **An attendee who hasn't confirmed their address gets no email** when an event
+  changes. The banner now says so. Writing to an unconfirmed address could reach
+  a stranger who never signed up.
+- A failed email is tried again for about 31 hours, because Brevo's 300 a day
+  may be used up. Above roughly 600 attendees some people would never get
+  theirs. Brevo's documentation didn't tell me what its API answers above the
+  limit; I assume a refusal, and any refusal is tried again.
+- Sent rows are deleted, so there's no history of who was emailed; Brevo's own
+  log has it.
+- An organizer who edits again within the minute starts that minute anew.
+
+## 029 Account page
+
+Nothing to set up.
+
+1. **On your computer**: `npm run migrate -w api` (new column
+   `users.deleted_at`). Then sign up with a throwaway address, click your name in
+   the header, and try all three forms.
+2. **On the live site**, after the deploy: log in as the demo account and open
+   `/account`. It should explain why there are no forms.
+
+Decisions to confirm:
+
+- The endpoint for a new password is `POST /v1/auth/change-password`, not
+  `/v1/me/password` as the issue suggested. The refresh cookie is only sent to
+  `/v1/auth`, and it says which session to keep.
+- Bookings of an upcoming event that was already cancelled are cancelled too when
+  you delete your account. Only what has started counts as history.
+- An organizer sees a deleted attendee as "Deleted user" without an address
+  (`email: null` in the API).

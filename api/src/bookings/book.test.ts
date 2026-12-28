@@ -77,6 +77,19 @@ describe("POST /v1/events/:id/bookings", () => {
     expect(rows).toEqual([{ event_id: eventId, user_id: attendee.id, status: "active" }]);
   });
 
+  // Only publishing needs a confirmed address (issue 026).
+  it("works, and so does cancelling, before the email address is confirmed", async () => {
+    const { accessToken } = await createUser({ emailVerified: false });
+
+    const booked = await book(await insertEvent(), accessToken);
+    expect(booked.status).toBe(201);
+    const cancelled = await request(app)
+      .post(`/v1/bookings/${booked.body.id}/cancel`)
+      .set("Authorization", `Bearer ${accessToken}`);
+
+    expect(cancelled.status).toBe(200);
+  });
+
   it("takes the seat and bumps version in the same change", async () => {
     const eventId = await insertEvent({ seatsBooked: 3 });
     const before = await eventRow(eventId);

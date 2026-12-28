@@ -164,7 +164,10 @@ export function EventPage({ id, user }: { id: string; user: User | null }) {
 
         <section className="booking">
           {closedReason && <p className="booking-closed">{closedReason}</p>}
-          {bookingState.kind === "done" && <p role="status">{bookingState.message}</p>}
+          {/* Not once the event is cancelled: "See you there!" would be wrong. */}
+          {bookingState.kind === "done" && event.status !== "cancelled" && (
+            <p role="status">{bookingState.message}</p>
+          )}
           {action === "cancel" && myBooking && (
             <>
               <p className="muted">You have a seat for this event.</p>

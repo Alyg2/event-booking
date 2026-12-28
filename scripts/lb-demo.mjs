@@ -98,7 +98,16 @@ async function logInDemoUser() {
     ({ res, body } = await json(`${API_1}/v1/auth/signup`, { method: "POST", body: JSON.stringify(DEMO_USER) }));
   }
   if (!res.ok) throw new Error(`could not log in the demo user: ${res.status} ${JSON.stringify(body)}`);
+  confirmDemoEmail();
   return body.accessToken;
+}
+
+// Creating an event needs a confirmed email address, and these instances run
+// with email off, so there is no link to open. Confirm it in the local
+// database instead.
+function confirmDemoEmail() {
+  const sql = `UPDATE users SET email_verified_at = now() WHERE email = '${DEMO_USER.email}' AND email_verified_at IS NULL`;
+  compose("exec", "-T", "postgres", "psql", "-U", "event_booking", "-d", "event_booking", "-c", sql);
 }
 
 // Reads an SSE stream until the first `data:` line, ignoring `: ping`.

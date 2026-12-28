@@ -1,8 +1,28 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { getAccessToken, setAccessToken } from "./api";
-import { logIn, logOut, restoreSession, signUp } from "./auth";
+import {
+  changeName,
+  changePassword,
+  deleteAccount,
+  fetchMe,
+  logIn,
+  logOut,
+  requestPasswordReset,
+  resendVerification,
+  resetPassword,
+  restoreSession,
+  signUp,
+  verifyEmail,
+} from "./auth";
 
-const user = { id: 1, email: "aly@example.com", displayName: "Aly", createdAt: "2026-12-21T10:00:00.000Z" };
+const user = {
+  id: 1,
+  email: "aly@example.com",
+  displayName: "Aly",
+  emailVerified: false,
+  isDemo: false,
+  createdAt: "2026-12-21T10:00:00.000Z",
+};
 
 function respondWith(status: number, body: unknown): typeof fetch {
   return async () => new Response(JSON.stringify(body), { status });
@@ -69,6 +89,120 @@ describe("restoreSession", () => {
 
     expect(await restoreSession(fetchFn)).toBeNull();
     expect(urls).toEqual(["/v1/auth/refresh"]);
+  });
+});
+
+describe("requestPasswordReset and resetPassword", () => {
+  function recorder(status: number, body: string | null) {
+    const calls: { url: string; method: string | undefined; body: unknown }[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body)) });
+      return new Response(body, { status });
+    };
+    return { calls, fetchFn };
+  }
+
+  it("send the email address, and the token with the new password", async () => {
+    const asked = recorder(202, "{}");
+    expect((await requestPasswordReset("aly@example.com", asked.fetchFn)).ok).toBe(true);
+    expect(asked.calls).toEqual([
+      { url: "/v1/auth/forgot-password", method: "POST", body: { email: "aly@example.com" } },
+    ]);
+
+    const changed = recorder(204, null);
+    expect((await resetPassword({ token: "t", password: "new words here" }, changed.fetchFn)).ok).toBe(true);
+    expect(changed.calls).toEqual([
+      { url: "/v1/auth/reset-password", method: "POST", body: { token: "t", password: "new words here" } },
+    ]);
+  });
+});
+
+describe("confirming an email address", () => {
+  it("sends the token from the link", async () => {
+    const calls: { url: string; method: string | undefined; body: unknown }[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body)) });
+      return new Response(null, { status: 204 });
+    };
+
+    expect((await verifyEmail("t", fetchFn)).ok).toBe(true);
+
+    expect(calls).toEqual([{ url: "/v1/auth/verify-email", method: "POST", body: { token: "t" } }]);
+  });
+
+  it("asks for a new link, also when the access token has just expired", async () => {
+    setAccessToken("expired");
+    const calls: string[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      calls.push(String(input));
+      if (String(input) === "/v1/auth/refresh") return new Response(JSON.stringify({ accessToken: "new" }));
+      const accepted = new Headers(init?.headers).get("Authorization") === "Bearer new";
+      return new Response("{}", { status: accepted ? 202 : 401 });
+    };
+
+    expect((await resendVerification(fetchFn)).ok).toBe(true);
+
+    const path = "/v1/auth/resend-verification";
+    expect(calls).toEqual([path, "/v1/auth/refresh", path]);
+  });
+
+  it("fetchMe returns the user as the server knows them now", async () => {
+    const result = await fetchMe(respondWith(200, { ...user, emailVerified: true }));
+
+    expect(result).toEqual({ ok: true, status: 200, data: { ...user, emailVerified: true } });
+  });
+});
+
+describe("the account page", () => {
+  type Call = { url: string; method: string | undefined; body: unknown };
+
+  // Refuses the first token as expired, as after 15 minutes on the page.
+  function apiWithExpiredToken(answer: () => Response) {
+    setAccessToken("expired");
+    const calls: Call[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      if (String(input) === "/v1/auth/refresh") return new Response(JSON.stringify({ accessToken: "new" }));
+      if (new Headers(init?.headers).get("Authorization") !== "Bearer new") return new Response("{}", { status: 401 });
+      calls.push({ url: String(input), method: init?.method, body: JSON.parse(String(init?.body)) });
+      return answer();
+    };
+    return { calls, fetchFn };
+  }
+
+  it("changes the name and returns the user", async () => {
+    const { calls, fetchFn } = apiWithExpiredToken(() => new Response(JSON.stringify(user)));
+
+    expect(await changeName("Aly", fetchFn)).toEqual({ ok: true, status: 200, data: user });
+
+    expect(calls).toEqual([{ url: "/v1/me", method: "PATCH", body: { displayName: "Aly" } }]);
+  });
+
+  it("changes the password, also when the access token has just expired", async () => {
+    const { calls, fetchFn } = apiWithExpiredToken(() => new Response(null, { status: 204 }));
+    const input = { currentPassword: "old words", newPassword: "new words" };
+
+    expect((await changePassword(input, fetchFn)).ok).toBe(true);
+
+    expect(calls).toEqual([{ url: "/v1/auth/change-password", method: "POST", body: input }]);
+    expect(getAccessToken()).toBe("new");
+  });
+
+  it("deletes the account and forgets the access token", async () => {
+    const { calls, fetchFn } = apiWithExpiredToken(() => new Response(null, { status: 204 }));
+
+    expect((await deleteAccount("my words", fetchFn)).ok).toBe(true);
+
+    expect(calls).toEqual([{ url: "/v1/me/delete", method: "POST", body: { password: "my words" } }]);
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("stays logged in when the password was wrong", async () => {
+    const wrong = { error: { code: "WRONG_PASSWORD", message: "That isn't your current password" } };
+    const { fetchFn } = apiWithExpiredToken(() => new Response(JSON.stringify(wrong), { status: 403 }));
+
+    expect(await deleteAccount("nope", fetchFn)).toMatchObject({ ok: false, message: wrong.error.message });
+
+    expect(getAccessToken()).toBe("new");
   });
 });
 

@@ -1,5 +1,6 @@
 import bcrypt from "bcrypt";
 import type pg from "pg";
+import { DEMO_ATTENDEE } from "../demo-account.js";
 import { AppError } from "../errors.js";
 import { isUniqueViolation } from "../pg-errors.js";
 import { withTransaction } from "../transaction.js";
@@ -12,6 +13,10 @@ export type User = {
   id: number;
   email: string;
   displayName: string;
+  // Has confirmed their email address (email-verification.ts).
+  emailVerified: boolean;
+  // The published demo account, which can't be changed (demo-account.ts).
+  isDemo: boolean;
   createdAt: string; // ISO 8601, UTC
 };
 
@@ -19,18 +24,21 @@ export type UserRow = {
   id: number;
   email: string;
   display_name: string;
+  email_verified_at: Date | null;
   created_at: Date;
 };
 
 // The columns behind User. Every query that returns a user selects exactly
 // these, so password_hash can't leak into a response by accident.
-export const USER_COLUMNS = "id, email, display_name, created_at";
+export const USER_COLUMNS = "id, email, display_name, email_verified_at, created_at";
 
 export function toUser(row: UserRow): User {
   return {
     id: row.id,
     email: row.email,
     displayName: row.display_name,
+    emailVerified: row.email_verified_at !== null,
+    isDemo: row.email === DEMO_ATTENDEE.email,
     createdAt: row.created_at.toISOString(),
   };
 }
@@ -67,6 +75,8 @@ export type AuthService = {
   logIn(input: LoginInput): Promise<AuthResult>;
   // The user id inside a valid, unexpired token, or null.
   verifyAccessToken(token: string): Promise<number | null>;
+  // null also for someone who deleted their account: their access token can
+  // still be valid for up to 15 minutes.
   getUser(id: number): Promise<User | null>;
   // Rotate a refresh token. null = 401 (missing, unknown, expired, or reused
   // after the grace window, in which case its whole family is now revoked).
@@ -101,11 +111,11 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
     return token;
   }
 
-  async function issue(row: UserRow): Promise<AuthResult> {
+  async function issue(client: Queryable, row: UserRow): Promise<AuthResult> {
     return {
       user: toUser(row),
       accessToken: await signAccessToken(jwtSecret, row.id, now()),
-      refreshToken: await storeRefreshToken(db, row.id),
+      refreshToken: await storeRefreshToken(client, row.id),
     };
   }
 
@@ -119,7 +129,7 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
         );
         const row = rows[0];
         if (!row) throw new Error("INSERT ... RETURNING returned no row");
-        return await issue(row);
+        return await issue(db, row);
       } catch (err) {
         // Let the unique constraint decide, rather than checking first: a
         // "SELECT then INSERT" would let two signups with one email race.
@@ -132,7 +142,7 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
 
     async logIn({ email, password }) {
       const { rows } = await db.query<UserRow & { password_hash: string }>(
-        `SELECT ${USER_COLUMNS}, password_hash FROM users WHERE email = $1`,
+        `SELECT ${USER_COLUMNS}, password_hash FROM users WHERE email = $1 AND deleted_at IS NULL`,
         [email],
       );
       const row = rows[0];
@@ -141,7 +151,19 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
       const matches = await hasher.compare(password, row?.password_hash ?? (await dummyHash));
       if (!row || !matches) throw invalidCredentials();
 
-      return issue(row);
+      // The password may have been reset while bcrypt was busy, and that reset
+      // must not miss this session. FOR SHARE locks the user's row until we
+      // commit: a reset (which updates that row) either came first, and then
+      // the hash is no longer the one we checked, or waits for us and ends
+      // the session we are about to create.
+      return withTransaction(db, async (client) => {
+        const unchanged = await client.query("SELECT 1 FROM users WHERE id = $1 AND password_hash = $2 FOR SHARE", [
+          row.id,
+          row.password_hash,
+        ]);
+        if (unchanged.rowCount === 0) throw invalidCredentials();
+        return issue(client, row);
+      });
     },
 
     verifyAccessToken(token) {
@@ -149,7 +171,9 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
     },
 
     async getUser(id) {
-      const { rows } = await db.query<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [id]);
+      const { rows } = await db.query<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1 AND deleted_at IS NULL`, [
+        id,
+      ]);
       return rows[0] ? toUser(rows[0]) : null;
     },
 
@@ -158,6 +182,14 @@ export function createAuthService({ db, jwtSecret, bcryptCost, now, hasher = bcr
       const hash = hashRefreshToken(token);
 
       const outcome = await withTransaction(db, async (client) => {
+        // Take turns with a password reset, for the same reason as in logIn:
+        // otherwise it could miss the new token we are about to insert. Two
+        // refreshes don't wait for each other here: FOR SHARE can be shared.
+        await client.query(
+          "SELECT 1 FROM users WHERE id = (SELECT user_id FROM refresh_tokens WHERE token_hash = $1) FOR SHARE",
+          [hash],
+        );
+
         // The happy path: revoke the token only if it is still live. This one
         // statement is the check *and* the change, so two requests with the
         // same token can't both pass: Postgres locks the row, the second

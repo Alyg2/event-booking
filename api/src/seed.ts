@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import bcrypt from "bcrypt";
 import type pg from "pg";
+import { DEMO_ATTENDEE } from "./demo-account.js";
 import { withTransaction } from "./transaction.js";
 import { truncateDataTables } from "./truncate.js";
 
@@ -8,10 +9,6 @@ import { truncateDataTables } from "./truncate.js";
 // without moderation"). `npm run seed` adds it; the nightly reset empties
 // every table and adds it again.
 
-// The published demo login. NOT a secret: it is printed in the README on
-// purpose, so visitors can try booking without signing up. Anyone can use
-// (and mess up) this account; the nightly reset puts it back.
-export const DEMO_ATTENDEE = { email: "demo@example.com", password: "demo-password" } as const;
 const DEMO_ATTENDEE_NAME = "Demo Attendee";
 
 // Everyone else the seed creates. Their password is random, never stored or
@@ -186,10 +183,12 @@ async function writeSeed(client: pg.PoolClient, hashes: Hashes, now: Date): Prom
   // 1. Users: insert, or update if the email exists already (an upsert).
   // Updating keeps the user's id, so nothing that points at them breaks,
   // and it resets the demo attendee's password to the published one.
+  // Verified: they can't confirm by email, their addresses have no mailbox.
   const upsert = async (email: string, displayName: string, hash: string): Promise<number> => {
     const { rows } = await client.query<{ id: number }>(
-      `INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3)
-       ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name
+      `INSERT INTO users (email, password_hash, display_name, email_verified_at) VALUES ($1, $2, $3, now())
+       ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash,
+         display_name = EXCLUDED.display_name, email_verified_at = EXCLUDED.email_verified_at
        RETURNING id`,
       [email, hash, displayName],
     );

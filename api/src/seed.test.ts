@@ -1,6 +1,7 @@
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { DEMO_ATTENDEE, DEMO_EVENT_COUNT, resetDemo, seedDemo } from "./seed.js";
+import { DEMO_ATTENDEE } from "./demo-account.js";
+import { DEMO_EVENT_COUNT, resetDemo, seedDemo } from "./seed.js";
 import { TEST_BCRYPT_COST, useTestApp } from "./testing/app.js";
 import { seatCountMismatches } from "./testing/invariants.js";
 
@@ -83,6 +84,15 @@ describe("seedDemo", () => {
 
     expect(res.status).toBe(200);
     expect(res.body.user.email).toBe(DEMO_ATTENDEE.email);
+  });
+
+  it("leaves every demo user with a verified email, also one that already existed", async () => {
+    await createUser({ email: DEMO_ATTENDEE.email, emailVerified: false });
+
+    await seedDemo(db, options);
+
+    const { rows } = await db.query("SELECT email FROM users WHERE email_verified_at IS NULL");
+    expect(rows).toEqual([]);
   });
 
   it("restores the demo attendee's published password if the account already existed", async () => {

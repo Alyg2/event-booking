@@ -117,6 +117,33 @@ describe("POST /v1/events", () => {
 
     expect(res.status).toBe(400);
   });
+
+  it("returns 403 EMAIL_NOT_VERIFIED until the address is confirmed, whatever the body", async () => {
+    const { user, accessToken } = await createUser({ emailVerified: false });
+
+    // Before the body is checked: no point in correcting a form you can't send.
+    for (const body of [validBody(), {}]) {
+      const res = await createEvent(accessToken, body);
+
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({
+        error: { code: "EMAIL_NOT_VERIFIED", message: "Confirm your email address before you create an event" },
+      });
+    }
+    expect((await db.query("SELECT 1 FROM events")).rows).toEqual([]);
+
+    // The same access token works right after confirming: the answer comes
+    // from the database, not from the token.
+    await db.query("UPDATE users SET email_verified_at = now() WHERE id = $1", [user.id]);
+    expect((await createEvent(accessToken)).status).toBe(201);
+  });
+
+  it("returns 401 for a valid token whose user no longer exists", async () => {
+    const { user, accessToken } = await createUser();
+    await db.query("DELETE FROM users WHERE id = $1", [user.id]);
+
+    expect((await createEvent(accessToken)).status).toBe(401);
+  });
 });
 
 describe("GET /v1/events/:id", () => {

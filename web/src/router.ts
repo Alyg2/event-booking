@@ -33,31 +33,43 @@ export function matchPath(pattern: string, path: string): Params | null {
 export type Route =
   | { name: "home" }
   | { name: "login" }
+  | { name: "forgotPassword" }
+  | { name: "resetPassword" }
+  | { name: "verifyEmail" }
   | { name: "event"; id: string }
   | { name: "editEvent"; id: string }
   | { name: "myEvents" }
   | { name: "myBookings" }
+  | { name: "account" }
   | { name: "notFound" };
 
 export function matchRoute(path: string): Route {
   if (matchPath("/", path)) return { name: "home" };
   if (matchPath("/login", path)) return { name: "login" };
+  if (matchPath("/forgot-password", path)) return { name: "forgotPassword" };
+  if (matchPath("/reset-password", path)) return { name: "resetPassword" };
+  if (matchPath("/verify-email", path)) return { name: "verifyEmail" };
   const event = matchPath("/events/:id", path);
   if (event?.id) return { name: "event", id: event.id };
   const edit = matchPath("/events/:id/edit", path);
   if (edit?.id) return { name: "editEvent", id: edit.id };
   if (matchPath("/my-events", path)) return { name: "myEvents" };
   if (matchPath("/my-bookings", path)) return { name: "myBookings" };
+  if (matchPath("/account", path)) return { name: "account" };
   return { name: "notFound" };
 }
 
 const PAGE_NAMES: Record<Route["name"], string | null> = {
   home: null,
   login: "Log in",
+  forgotPassword: "Forgot password",
+  resetPassword: "Choose a new password",
+  verifyEmail: "Confirm your email address",
   event: "Event", // the event page replaces it with the event's own title
   editEvent: "Edit event",
   myEvents: "My events",
   myBookings: "My bookings",
+  account: "Your account",
   notFound: "Page not found",
 };
 
@@ -90,16 +102,23 @@ export function isPlainLeftClick(event: ClickLike): boolean {
 // fire our own; the app listens for both it and the back button's popstate.
 const NAVIGATE_EVENT = "app:navigate";
 
-export function navigate(path: string): void {
-  if (path === window.location.pathname) return;
-  window.history.pushState(null, "", path);
+// `to` is a path with its query string, if it has one: "/" and "/?q=jazz" are
+// different places. keepScroll is for a change within the same page.
+export function navigate(to: string, { keepScroll = false } = {}): void {
+  if (to === currentAddress()) return;
+  window.history.pushState(null, "", to);
   // A new page starts at the top, as after a normal page load. (Back and
   // forward don't come through here: the browser restores their position.)
-  window.scrollTo(0, 0);
+  if (!keepScroll) window.scrollTo(0, 0);
   window.dispatchEvent(new Event(NAVIGATE_EVENT));
 }
 
-export function onPathChange(listener: () => void): () => void {
+// Where we are: "/events/42" or "/?q=jazz".
+export function currentAddress(): string {
+  return window.location.pathname + window.location.search;
+}
+
+export function onAddressChange(listener: () => void): () => void {
   window.addEventListener("popstate", listener);
   window.addEventListener(NAVIGATE_EVENT, listener);
   return () => {

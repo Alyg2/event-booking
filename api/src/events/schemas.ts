@@ -76,6 +76,25 @@ const instant = z.iso.datetime({
   message: "Must be an ISO 8601 date-time with Z or an offset, e.g. 2027-01-15T19:30:00Z",
 });
 
+// The words of a search: "  postgres   library " is ["postgres", "library"].
+export function searchWords(q: string): string[] {
+  return q.split(/\s+/).filter((word) => word !== "");
+}
+
+const MAX_SEARCH_WORDS = 10;
+
+// ?q=, the text search. Each word becomes one more condition on every row
+// read, so their number is capped. Postgres text can't hold a NUL character
+// and would throw, a 500, so it's refused here. An empty search box is not an
+// error: it means "no text filter".
+const searchText = z
+  .string()
+  .trim()
+  .max(100, "Must be at most 100 characters")
+  .refine((q) => !q.includes("\0"), "Must not contain a NUL character")
+  .refine((q) => searchWords(q).length <= MAX_SEARCH_WORDS, `Must be at most ${MAX_SEARCH_WORDS} words`)
+  .transform((q) => (q === "" ? undefined : q));
+
 // The query of GET /v1/events. Kept a plain object of strings and numbers,
 // so it is easy to turn into a cache key later (issue 019).
 //
@@ -85,12 +104,15 @@ const instant = z.iso.datetime({
 // left open. So ?to=... alone includes past events too. Inclusive start +
 // exclusive end means back-to-back ranges (January, then February) never
 // show an event twice or miss one at exactly midnight.
+// q narrows whichever of the two applies: every word must appear somewhere in
+// the title, description or location.
 // from / to stay the client's strings here; the service turns them into one
 // canonical UTC spelling (canonicalListQuery below) before using them.
 export const listEventsQuerySchema = z
   .object({
     limit: limitSchema,
     cursor: z.string().optional(),
+    q: searchText.optional(),
     from: instant.optional(),
     to: instant.optional(),
   })
@@ -119,11 +141,13 @@ export function canonicalInstant(value: string): string {
   return beyondMillis ? utc.replace(/Z$/, `${beyondMillis}Z`) : utc;
 }
 
-// The parsed list query with from / to in their one canonical spelling.
+// The parsed list query with from / to in their one canonical spelling, and
+// one space between the words of q.
 // Applied before anything else uses the query (cursor scope, SQL, cache key).
 export function canonicalListQuery(query: ListEventsQuery): ListEventsQuery {
   const canonical: ListEventsQuery = { limit: query.limit };
   if (query.cursor !== undefined) canonical.cursor = query.cursor;
+  if (query.q !== undefined) canonical.q = searchWords(query.q).join(" ");
   if (query.from !== undefined) canonical.from = canonicalInstant(query.from);
   if (query.to !== undefined) canonical.to = canonicalInstant(query.to);
   return canonical;
@@ -133,6 +157,7 @@ export function canonicalListQuery(query: ListEventsQuery): ListEventsQuery {
 // query (defaults applied), never the raw query string, with the fields in
 // a fixed order. So ?limit=20 and no limit, or from=01:00+01:00 and
 // from=00:00Z, share one key. The cursor is a separate part of the key.
+// q isn't in it because a search never reaches the cache (service.ts).
 export function listCacheFilter(query: ListEventsQuery): string {
   return JSON.stringify({ limit: query.limit, from: query.from ?? null, to: query.to ?? null });
 }

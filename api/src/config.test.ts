@@ -19,6 +19,7 @@ describe("loadConfig", () => {
       JWT_SECRET: "a".repeat(32),
       TRUST_PROXY_HOPS: 1,
       PORT: 4000,
+      EMAIL_CHANGE_DELAY_SECONDS: 60,
     });
   });
 
@@ -64,5 +65,62 @@ describe("loadConfig", () => {
 
   it("rejects a negative TRUST_PROXY_HOPS", () => {
     expect(() => loadConfig({ ...validEnv, TRUST_PROXY_HOPS: "-1" })).toThrow(/TRUST_PROXY_HOPS/);
+  });
+
+  describe("email settings", () => {
+    const brevo = { BREVO_API_KEY: "xkeysib-test", EMAIL_FROM: "events@site.dev", APP_URL: "https://site.dev" };
+
+    it("are all optional", () => {
+      const config = loadConfig(validEnv);
+
+      expect(config.BREVO_API_KEY).toBeUndefined();
+      expect(config.EMAIL_FILE_DIR).toBeUndefined();
+    });
+
+    it("accept Brevo with a from address, or a folder", () => {
+      expect(loadConfig({ ...validEnv, ...brevo })).toMatchObject(brevo);
+
+      const folder = { EMAIL_FILE_DIR: ".emails", APP_URL: "http://localhost:5173" };
+      expect(loadConfig({ ...validEnv, ...folder })).toMatchObject(folder);
+    });
+
+    it("wait 60 s before announcing a changed event, unless told otherwise", () => {
+      const delay = (value?: string) =>
+        loadConfig({ ...validEnv, EMAIL_CHANGE_DELAY_SECONDS: value }).EMAIL_CHANGE_DELAY_SECONDS;
+
+      expect(delay()).toBe(60);
+      expect(delay("0")).toBe(0);
+      expect(() => delay("-1")).toThrow(/EMAIL_CHANGE_DELAY_SECONDS/);
+      expect(() => delay("soon")).toThrow(/EMAIL_CHANGE_DELAY_SECONDS/);
+    });
+
+    it("refuse a Brevo key without EMAIL_FROM, without printing the key", () => {
+      const env = { ...validEnv, ...brevo, EMAIL_FROM: undefined };
+
+      expect(() => loadConfig(env)).toThrow(/EMAIL_FROM: required when BREVO_API_KEY is set/);
+      expect(() => loadConfig(env)).not.toThrow(/xkeysib/);
+    });
+
+    it("refuse any sender without APP_URL, because links need it", () => {
+      expect(() => loadConfig({ ...validEnv, ...brevo, APP_URL: undefined })).toThrow(/APP_URL: required/);
+      expect(() => loadConfig({ ...validEnv, EMAIL_FILE_DIR: ".emails" })).toThrow(/APP_URL: required/);
+    });
+
+    it("refuse Brevo and a folder together: only one can be meant", () => {
+      expect(() => loadConfig({ ...validEnv, ...brevo, EMAIL_FILE_DIR: ".emails" })).toThrow(/EMAIL_FILE_DIR/);
+    });
+
+    it("refuse an EMAIL_FROM that isn't an address", () => {
+      expect(() => loadConfig({ ...validEnv, ...brevo, EMAIL_FROM: "Event booking" })).toThrow(/EMAIL_FROM/);
+    });
+
+    it("keep only the origin of APP_URL, so a trailing slash can't break links", () => {
+      expect(loadConfig({ ...validEnv, APP_URL: "https://site.dev/" }).APP_URL).toBe("https://site.dev");
+    });
+
+    it("refuse an APP_URL that isn't a web address", () => {
+      expect(() => loadConfig({ ...validEnv, APP_URL: "site.dev" })).toThrow(/APP_URL/);
+      expect(() => loadConfig({ ...validEnv, APP_URL: "javascript:alert(1)" })).toThrow(/APP_URL/);
+    });
   });
 });

@@ -14,6 +14,35 @@ const configSchema = z.object({
   // which instance behind a load balancer answered (e.g. "api-1"). When
   // unset, index.ts uses the machine's hostname (in Docker: the container id).
   INSTANCE_ID: z.string().min(1).optional(),
+  // Email (src/email/). Set BREVO_API_KEY to really send, or EMAIL_FILE_DIR
+  // to write each email to a file (development). Neither: email is off.
+  BREVO_API_KEY: z.string().min(1).optional(),
+  EMAIL_FROM: z.email().optional(),
+  EMAIL_FILE_DIR: z.string().min(1).optional(),
+  // How long the email about a changed time or place waits, so that several
+  // quick edits become one. The end-to-end tests shorten it.
+  EMAIL_CHANGE_DELAY_SECONDS: z.coerce.number().int().min(0).default(60),
+  // This site's public address, for the links in emails. Only the origin is
+  // kept, so "https://site.dev/" can't turn into "https://site.dev//reset".
+  APP_URL: z
+    .url({ protocol: /^https?$/ })
+    .transform((url) => new URL(url).origin)
+    .optional(),
+}).superRefine((env, ctx) => {
+  // Rules between variables: half-configured email should stop the server at
+  // startup, not fail later when somebody needs a password reset.
+  const problem = (name: string, message: string) =>
+    ctx.addIssue({ code: "custom", path: [name], message });
+
+  if (env.BREVO_API_KEY && !env.EMAIL_FROM) {
+    problem("EMAIL_FROM", "required when BREVO_API_KEY is set");
+  }
+  if (env.BREVO_API_KEY && env.EMAIL_FILE_DIR) {
+    problem("EMAIL_FILE_DIR", "can't be combined with BREVO_API_KEY: choose one");
+  }
+  if ((env.BREVO_API_KEY || env.EMAIL_FILE_DIR) && !env.APP_URL) {
+    problem("APP_URL", "required when BREVO_API_KEY or EMAIL_FILE_DIR is set (links in emails use it)");
+  }
 });
 
 export type Config = z.infer<typeof configSchema>;

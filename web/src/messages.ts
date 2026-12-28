@@ -21,12 +21,15 @@ const BY_CODE: Record<string, string> = {
 const FIELD_LABELS: Record<string, string> = {
   email: "Email",
   password: "Password",
+  currentPassword: "Current password",
+  newPassword: "New password",
   displayName: "Display name",
   title: "Title",
   description: "Description",
   location: "Location",
   startsAt: "Start time",
   totalSeats: "Number of seats",
+  q: "Search text",
 };
 
 // One problem, "startsAt: Must be in the future", as a sentence.

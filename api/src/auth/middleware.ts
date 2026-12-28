@@ -28,6 +28,35 @@ export function requireAuth(auth: AuthService): RequestHandler {
   };
 }
 
+// For publishing: only with a confirmed email address, 403 otherwise. Runs
+// after requireAuth. It asks the database, because the access token could be
+// 15 minutes out of date. An address never becomes unconfirmed again, so
+// nothing can change between this check and the handler.
+export function requireVerifiedEmail(auth: AuthService): RequestHandler {
+  return async (req, _res, next) => {
+    const user = await auth.getUser(userIdOf(req));
+    if (!user) throw unauthenticated();
+    if (!user.emailVerified) {
+      throw new AppError(403, "EMAIL_NOT_VERIFIED", "Confirm your email address before you create an event");
+    }
+    next();
+  };
+}
+
+// For changing the account itself: not the published demo account, 403. One
+// visitor could otherwise lock everyone else out until the nightly reset.
+// Runs after requireAuth.
+export function refuseDemoAccount(auth: AuthService): RequestHandler {
+  return async (req, _res, next) => {
+    const user = await auth.getUser(userIdOf(req));
+    if (!user) throw unauthenticated();
+    if (user.isDemo) {
+      throw new AppError(403, "DEMO_ACCOUNT", "Everyone shares the demo account, so it can't be changed or deleted");
+    }
+    next();
+  };
+}
+
 // The logged-in user's id in a route behind requireAuth. Throws (a 500) if a
 // route forgot requireAuth, instead of silently treating it as public.
 export function userIdOf(req: Request): number {
