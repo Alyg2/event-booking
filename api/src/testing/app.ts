@@ -110,8 +110,10 @@ export function useTestApp(
   // per-IP rate limit).
   // Use it whenever a test needs "some logged-in user", e.g. 20 users for a
   // concurrency test. Emails are unique per call unless you pass one.
+  // The email address is verified, because most tests need someone who may do
+  // everything; pass emailVerified: false for a user who hasn't confirmed it.
   async function createUser(
-    fields: { email?: string; displayName?: string; password?: string } = {},
+    fields: { email?: string; displayName?: string; password?: string; emailVerified?: boolean } = {},
   ): Promise<{ user: User; accessToken: string; password: string }> {
     // Taken before any await, so concurrent calls (Promise.all) each get
     // their own number.
@@ -123,8 +125,9 @@ export function useTestApp(
         ? await (defaultHash ??= bcrypt.hash(TEST_PASSWORD, TEST_BCRYPT_COST))
         : await bcrypt.hash(password, TEST_BCRYPT_COST);
     const { rows } = await db.query<UserRow>(
-      `INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3) RETURNING ${USER_COLUMNS}`,
-      [fields.email ?? `user${n}@example.com`, hash, fields.displayName ?? `User ${n}`],
+      `INSERT INTO users (email, password_hash, display_name, email_verified_at)
+       VALUES ($1, $2, $3, CASE WHEN $4::boolean THEN now() END) RETURNING ${USER_COLUMNS}`,
+      [fields.email ?? `user${n}@example.com`, hash, fields.displayName ?? `User ${n}`, fields.emailVerified ?? true],
     );
     const row = rows[0];
     if (!row) throw new Error("insert returned no row");

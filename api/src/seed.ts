@@ -186,10 +186,12 @@ async function writeSeed(client: pg.PoolClient, hashes: Hashes, now: Date): Prom
   // 1. Users: insert, or update if the email exists already (an upsert).
   // Updating keeps the user's id, so nothing that points at them breaks,
   // and it resets the demo attendee's password to the published one.
+  // Verified: they can't confirm by email, their addresses have no mailbox.
   const upsert = async (email: string, displayName: string, hash: string): Promise<number> => {
     const { rows } = await client.query<{ id: number }>(
-      `INSERT INTO users (email, password_hash, display_name) VALUES ($1, $2, $3)
-       ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name
+      `INSERT INTO users (email, password_hash, display_name, email_verified_at) VALUES ($1, $2, $3, now())
+       ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash,
+         display_name = EXCLUDED.display_name, email_verified_at = EXCLUDED.email_verified_at
        RETURNING id`,
       [email, hash, displayName],
     );

@@ -12,6 +12,8 @@ export type User = {
   id: number;
   email: string;
   displayName: string;
+  // Has confirmed their email address (email-verification.ts).
+  emailVerified: boolean;
   createdAt: string; // ISO 8601, UTC
 };
 
@@ -19,18 +21,20 @@ export type UserRow = {
   id: number;
   email: string;
   display_name: string;
+  email_verified_at: Date | null;
   created_at: Date;
 };
 
 // The columns behind User. Every query that returns a user selects exactly
 // these, so password_hash can't leak into a response by accident.
-export const USER_COLUMNS = "id, email, display_name, created_at";
+export const USER_COLUMNS = "id, email, display_name, email_verified_at, created_at";
 
 export function toUser(row: UserRow): User {
   return {
     id: row.id,
     email: row.email,
     displayName: row.display_name,
+    emailVerified: row.email_verified_at !== null,
     createdAt: row.created_at.toISOString(),
   };
 }

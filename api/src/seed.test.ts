@@ -85,6 +85,15 @@ describe("seedDemo", () => {
     expect(res.body.user.email).toBe(DEMO_ATTENDEE.email);
   });
 
+  it("leaves every demo user with a verified email, also one that already existed", async () => {
+    await createUser({ email: DEMO_ATTENDEE.email, emailVerified: false });
+
+    await seedDemo(db, options);
+
+    const { rows } = await db.query("SELECT email FROM users WHERE email_verified_at IS NULL");
+    expect(rows).toEqual([]);
+  });
+
   it("restores the demo attendee's published password if the account already existed", async () => {
     await createUser({ email: DEMO_ATTENDEE.email, password: "someone else's password" });
 
