@@ -87,6 +87,32 @@ describe("GET /v1/health", () => {
   });
 });
 
+describe("GET /v1/health/live", () => {
+  it("returns 200 even when Postgres and Redis are both down", async () => {
+    const app = createApp({ logger, db: deadDb, redis: deadRedis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "api-test" });
+
+    const res = await request(app).get("/v1/health/live");
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ status: "ok", instance: "api-test" });
+  });
+
+  it("does not touch Postgres or Redis, so calling it often lets the database sleep", async () => {
+    // A pool connects on its first query, so no connections means no queries.
+    const unusedDb = new pg.Pool({ connectionString: TEST_DATABASE_URL });
+    const app = createApp({ logger, db: unusedDb, redis, live: noLiveUpdates(), jwtSecret: TEST_JWT_SECRET, instanceId: "api-test" });
+    const before = await redis.info("stats");
+
+    const res = await request(app).get("/v1/health/live");
+
+    expect(res.status).toBe(200);
+    expect(unusedDb.totalCount).toBe(0);
+    // INFO itself counts as one command, so only our own may appear.
+    expect(processed(await redis.info("stats")) - processed(before)).toBe(1);
+    await unusedDb.end();
+  });
+});
+
 function processed(stats: string): number {
   const match = /total_commands_processed:(\d+)/.exec(stats);
   return Number(match?.[1]);
