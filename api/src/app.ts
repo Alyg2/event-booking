@@ -103,7 +103,7 @@ export function createApp({
     wakeEmailOutbox,
     emailChangeDelaySeconds,
   });
-  const account = createAccountService({ db, listCache });
+  const account = createAccountService({ db, listCache, bcryptCost });
   const bookings = createBookingsService({ db, publish: live.publish });
 
   const v1 = express.Router();
@@ -111,7 +111,7 @@ export function createApp({
   // Rate limits share the app's clock, so tests can move to the next window.
   const limits = { redis, logger, now };
   v1.use(authRouter({ auth, passwordReset, emailVerification, background, limits }));
-  v1.use(accountRouter({ account, auth }));
+  v1.use(accountRouter({ account, auth, limits }));
   v1.use(eventsRouter({ events, auth, now, limits, live }));
   v1.use(bookingsRouter({ bookings, auth, limits }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.

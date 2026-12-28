@@ -30,11 +30,15 @@ const displayName = z.string().trim().min(1, "Required").max(50, "Must be at mos
 
 export const signupSchema = z.object({ email: emailAddress, password: newPassword, displayName });
 
+// The password you have now. The rules for choosing one don't matter here: a
+// wrong password is simply wrong.
+const currentPassword = z.string().min(1, "Required").refine(fitsBcrypt, tooLong);
+
 // No email format check on login: a malformed email just fails like any
 // unknown email, with the one generic INVALID_CREDENTIALS.
 export const loginSchema = z.object({
   email: normalisedEmail.min(1, "Required").max(254, emailTooLong),
-  password: z.string().min(1, "Required").refine(fitsBcrypt, tooLong),
+  password: currentPassword,
 });
 
 export const forgotPasswordSchema = z.object({ email: emailAddress });
@@ -45,7 +49,15 @@ export const verifyEmailSchema = z.object({ token: z.string().min(1, "Required")
 
 export const changeNameSchema = z.object({ displayName });
 
+export const changePasswordSchema = z
+  .object({ currentPassword, newPassword })
+  .refine((body) => body.newPassword !== body.currentPassword, {
+    path: ["newPassword"],
+    message: "Must be different from the current one",
+  });
+
 export type SignupInput = z.infer<typeof signupSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
 export type ChangeNameInput = z.infer<typeof changeNameSchema>;
+export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
