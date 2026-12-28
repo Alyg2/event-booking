@@ -96,6 +96,23 @@ test("book a seat, then cancel the booking", async ({ page, request }) => {
   await expect(page.getByRole("button", { name: "Book a seat" })).toBeVisible();
 });
 
+test("an event cancelled while you look at it no longer says you're booked", async ({ page, request }) => {
+  const organizer = await createVerifiedAccount(request);
+  const event = await createEvent(request, organizer, 5);
+  await logIn(page, (await createAccount(request)).email);
+  await page.goto(`/events/${event.id}`);
+  await page.getByRole("button", { name: "Book a seat" }).click();
+  await expect(page.getByText("See you there!")).toBeVisible();
+
+  const cancelled = await request.post(`/v1/events/${event.id}/cancel`, {
+    headers: { Authorization: `Bearer ${organizer.token}` },
+  });
+  expect(cancelled.status()).toBe(200);
+
+  await expect(page.getByText("This event has been cancelled by the organizer.")).toBeVisible();
+  await expect(page.getByText("See you there!")).toHaveCount(0);
+});
+
 test("a full event says why you can't book", async ({ page, request }) => {
   const organizer = await createVerifiedAccount(request);
   const event = await createEvent(request, organizer, 1);
