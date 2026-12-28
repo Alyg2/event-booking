@@ -3,6 +3,28 @@
 Things only you can do (accounts, real secrets, GitHub settings), plus
 decisions I made on my own that you should confirm. Grouped by issue.
 
+## After merging `more-features`: do this first
+
+Read the `more-features` entries at the end of `docs/build-log.md` before you
+merge. 025 and 029 changed login, refresh and booking, which you must be able
+to explain. After the deploy is live, in this order (your live address is
+`https://<your-service>.onrender.com`):
+
+1. **Render logs** say `email is on: Brevo` (024 step 7).
+2. **Sign up on the live site** with a real inbox, open the email, confirm, and
+   create an event (026). Then try **Forgot password?** (025). Look in spam.
+   Until email works, new accounts can't create events. The nightly reset
+   deletes this account again.
+3. Open `/v1/health/live`, **then** change Render's **Health Check Path** to
+   `/v1/health/live` (023 steps 1 and 2).
+4. **Then** add the GitHub *variable* `APP_URL` and run the "Keep the site
+   awake" workflow once (023 steps 3 and 4). Not before step 3: it would keep
+   the Neon database awake and use up its free hours.
+5. **On your computer**: add the two lines from 024 step 10 to `.env`, and run
+   `npm run migrate -w api` once (four new migrations).
+6. Read the "Decisions to confirm" lists of 024 to 029 and tell me what you
+   want changed.
+
 ## Start here: top priorities
 
 In this order. The details are in the issue sections below.
