@@ -213,6 +213,7 @@ name, never email; no attendees) can't be forgotten in one endpoint.
   100x).
 - Create, edit and cancel invalidate the list cache and publish a live
   update, both after commit.
+- **Text search** (`?q=`): see "Searching events" below.
 - Trade-off: malformed ids (`abc`, `0`, too big for the column) are `400
   VALIDATION_FAILED`, like every other schema failure; only a valid unknown
   id is `404`.
@@ -232,7 +233,7 @@ used by every list (public events, My events, My bookings, attendees).
   it, so its contents can change. It isn't secret; it holds only public
   sort values.
 - **Scoped**: the cursor carries which list and filter made it
-  (`events` + canonical from/to; `my-events` + user; `my-bookings` + user +
+  (`events` + canonical from/to + the search text; `my-events` + user; `my-bookings` + user +
   tab; `attendees` + event). Using it elsewhere is `400 INVALID_CURSOR`.
   Malformed cursors are the same 400, and the message never echoes them.
 - **Microsecond keys**: Postgres timestamps have microseconds, JS `Date`
@@ -328,6 +329,9 @@ relying on it.
   the event page is live via SSE, and the booking transaction is what
   enforces the limit. Invalidating on every booking would empty the cache
   exactly when it's busiest.
+- **Text searches skip it.** Every spelling would be a key of its own, so
+  almost nobody would find their page there, and anyone could fill Redis with
+  random words. A cache only helps when many people ask the same question.
 - **Optional**: any Redis error is caught, the list comes from Postgres, and
   a warning is logged at most once a minute. The cache can never fail a
   request.
@@ -419,7 +423,8 @@ would need a library outside the approved list).
 
 - **Router** (`web/src/router.ts`): a path matcher (`/events/:id`),
   `history.pushState` navigation and a `popstate` listener, so every screen
-  has its own URL and the back button works. About 80 lines instead of
+  has its own URL and the back button works. The query string counts too:
+  `/` and `/?q=jazz` are different places. About 80 lines instead of
   React Router.
 - **API client** (`web/src/api.ts`): one fetch wrapper; the access token
   lives in a module variable (memory only). On page load it calls refresh to
@@ -635,6 +640,50 @@ Details:
   `/v1/me` again after confirming, and a tab you come back to does the same,
   because mail programs open links in a new one.
 
+## Searching events
+
+Issue 027. `GET /v1/events?q=` and the form on the home page
+(`web/src/search.ts`, `web/src/pages/HomePage.tsx`).
+
+- **What matches**: every word of `q` must be somewhere in the title,
+  description or location, so `postgres library` finds a Postgres talk at the
+  library. One condition per word: `(title ILIKE $1 OR description ILIKE $1 OR
+  location ILIKE $1)`, joined with `AND`.
+- **`%`, `_` and `\` are escaped**, so a search for `100%` means that text.
+  Two separate things: `$1` stops the text becoming SQL; escaping stops it
+  becoming a wildcard.
+- **No index helps.** A B-tree is sorted from the first letter, so it can't
+  find `%jazz%`. Postgres can walk the events in date order through the
+  `starts_at` index and checks the text of each, stopping once the page is
+  full. A search with few matches reads all upcoming events: fine for a few
+  thousand. The number of words is capped because each is another check on
+  every row.
+- **Next step, not built**: a `pg_trgm` GIN index, which indexes every
+  three-letter piece, so the same `ILIKE` query becomes fast (for words of
+  three letters or more). After that full-text search (`tsvector`), which
+  understands word forms ("run" finds "running") and can rank results, but no
+  longer finds the middle of a word. Both make every write slower, and at this
+  size there is nothing to gain.
+- **The URL holds the filters**, not the component's state. The page shows
+  what the URL says and the form only changes the URL, so sharing, reload,
+  Back and Forward need no code of their own. A URL can come from anyone: a
+  date that isn't a real day counts as not set.
+- **Days belong to the viewer.** The API only takes instants. The browser
+  turns "to 12 January" into the midnight *after* it, where the viewer is,
+  counting in calendar days and not in 24 hours (a day with a clock change has
+  23 or 25).
+- **"Now" is decided once per search.** A "to" without a "from" starts now. If
+  every page worked out "now" again, `from` would differ, and with it the
+  cursor's scope, and **Load more** would be `400 INVALID_CURSOR`. So the first
+  request's query is kept and sent again. With no dates at all nothing is
+  sent, and the plain home page keeps using its cached list.
+- **Late answers are ignored.** Two quick searches can be answered in the
+  wrong order; when a new one starts, the old one's answer no longer counts.
+- Trade-offs: "now" is the visitor's clock when a date is set, so a wrong one
+  can show an event that just started (booking it is still refused by the
+  server). Accents matter: `soiree` doesn't find `Soirée`. Search isn't
+  rate-limited; the caps and the page size bound the work of one request.
+
 ## Public demo without moderation
 
 v1 has no admin role, so nobody can remove an event. Spam on the public demo
@@ -700,6 +749,7 @@ is bounded instead:
 - **One production instance**, kept awake only by a best-effort schedule. Multi-instance behaviour
   (shared rate limits, SSE fan-out) is proven by tests, and locally by the
   nginx setup of issue 022, not in production.
+- **Search reads every upcoming event** when few match, and has no rate limit.
 - **UI checked by hand.** Only the front end's logic has automated tests.
 - **No monitoring or alerting** beyond JSON logs.
 - **Email off means no new organizers.** Without a working email provider, new
@@ -738,6 +788,8 @@ not something to build in advance.
   or serve-stale-while-revalidate), a cap on cached filters, and the nightly
   reset clearing the namespace. Then a **CDN** in front of the public list
   and the static front end (hashed asset files can be cached forever).
+- **Search**: a `pg_trgm` GIN index, then full-text search, and a rate limit
+  per IP (see "Searching events").
 - **CDN for the front end**: serve `web/dist` from a CDN instead of the API
   container, keeping the same origin through the CDN's routing so cookies
   and no-CORS still hold.

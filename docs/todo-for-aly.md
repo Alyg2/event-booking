@@ -718,3 +718,16 @@ Decisions to confirm:
 - `POST /v1/auth/verify-email` is limited to 20 an hour per IP, like the reset.
 - `npm run demo:lb` confirms its own demo user directly in your local
   database, because it runs without email.
+
+## 027 Search and filter
+
+Nothing to set up.
+
+Decisions to confirm:
+
+- A search takes at most 10 words (and 100 characters).
+- After a search the page scrolls the form to the top of the window and moves
+  the focus to the heading above it. This closes a phone's keyboard, and tells
+  screen readers where they are.
+- Search isn't rate-limited. If the live site ever gets hammered, that is the
+  first thing to add.

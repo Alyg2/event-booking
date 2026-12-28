@@ -50,7 +50,7 @@ minimal React front end of five screens.
 
 1. As a visitor, I want to see a list of upcoming events, soonest first, so that I can find something to attend.
 2. As a visitor, I want to load more events with a "Load more" button, so that I can browse past the first page without the list jumping or repeating events.
-3. As a visitor, I want to filter events by a date range in my own timezone, so that I can find events on the days I'm free (API only in v1).
+3. As a visitor, I want to filter events by a date range in my own timezone, so that I can find events on the days I'm free (API only in v1). **(changed after the build: issue 027 adds a search form to the home page.)**
 4. As a visitor, I want to see cancelled events marked "Cancelled", so that I don't plan around an event that won't happen.
 5. As a visitor, I want to open an event page with its title, description, date/time, location and seats left, so that I can decide whether to book.
 6. As a visitor, I want the seats-left number on the event page to update live as others book and cancel, so that I see the real availability without refreshing.
@@ -116,6 +116,7 @@ minimal React front end of five screens.
 54. **(added after the build: issue 023)** As a visitor, I want the site to open quickly even if nobody has used it for a while.
 55. **(added after the build: issue 025)** As a user who forgot my password, I want a reset link by email, so that I can get back in.
 56. **(added after the build: issue 026)** As a visitor, I want events to come from people with a confirmed address, so that the list isn't full of spam.
+57. **(added after the build: issue 027)** As a visitor, I want to search events by text, so that I can find something I'm interested in.
 
 ## Implementation Decisions
 
@@ -211,7 +212,7 @@ minimal React front end of five screens.
 - Error format everywhere: `{ "error": { "code": "SNAKE_CASE_CODE", "message": "Human readable" } }`. Malformed input that fails a zod schema is 400 `VALIDATION_FAILED`.
 - Pagination: opaque base64url cursor of the sort key; default 20, max 50, `limit > 50` is 400. No total counts. **(changed during build: the cursor is base64url JSON of `{ scope, key }`; timestamp keys keep Postgres's microseconds, produced as text by Postgres.)**
 - List orders: public `(starts_at ASC, id)`; My bookings upcoming `(starts_at ASC, booking id)` and past `(starts_at DESC, booking id)`; My events `(starts_at DESC, id)`; attendees `(created_at ASC, booking id)`. A cursor is valid only for the list and filter that produced it. **(changed during build: ties are broken by id / booking id ascending in every list, including the descending ones. Scopes: public list + canonical from/to (the same instant written with `Z` or an offset is one filter); My events + user; My bookings + user + tab; attendees + event.)**
-- Public list filters: `upcoming` (default, `starts_at > now()`), or `from` / `to` as ISO 8601 instants with offset. The API never guesses timezones. Cancelled events are included, with their status. **(changed during build: `from` is inclusive and `to` exclusive, either may be omitted, a range replaces the upcoming default (so it can include past events), and `from` must be before `to`.)**
+- Public list filters: `upcoming` (default, `starts_at > now()`), or `from` / `to` as ISO 8601 instants with offset. The API never guesses timezones. Cancelled events are included, with their status. **(changed during build: `from` is inclusive and `to` exclusive, either may be omitted, a range replaces the upcoming default (so it can include past events), and `from` must be before `to`.)** **(added after the build: issue 027)** `q`, at most 100 characters and 10 words: every word must appear, in any case, in the title, description or location. It narrows the upcoming list or the range, is part of the cursor's scope, and skips the list cache.
 - Validation: title 1–120 chars; description up to 5000 chars; location 1–200 chars; starts_at an ISO 8601 instant in the future; total_seats integer 1–10000.
 
 ### Live updates
@@ -227,7 +228,7 @@ minimal React front end of five screens.
 ### Front end (minimal, plain CSS)
 
 - Five screens, each with its own URL: event list (`/`), event page (`/events/:id`), log in / sign up (`/login`), My bookings (`/my-bookings`), My events (`/my-events`, with create form, cancel button and attendee list).
-- The date-range filter is API-only in v1. **(changed after the build: editing has a screen, `/events/:id/edit`, with the create form pre-filled. It sends only the fields that changed.)**
+- The date-range filter is API-only in v1. **(changed after the build: issue 027. The home page has a search form: text, from day, to day. The filters are in the URL, `/?q=jazz&from=2027-01-10&to=2027-01-12`; days are the viewer's own.)** **(changed after the build: editing has a screen, `/events/:id/edit`, with the create form pre-filled. It sends only the fields that changed.)**
 - **(added after the build: issue 025)** `/forgot-password` and `/reset-password`, reached from the login form and from the email.
 - **(added after the build: issue 026)** `/verify-email`, reached from the email, and a "Confirm your email address" banner with **Resend email** until it's done.
 - Demo banner on every page.
@@ -270,7 +271,7 @@ minimal React front end of five screens.
 
 - Paid tickets (Stripe), waitlists, email notifications, Google login, image uploads, mobile app.
 - Admin role and moderation (designed; listed as a next step in the design doc).
-- Date-range filter UI (API only).
+- **(The date-range filter's screen was here; added after the build: issue 027.)**
 - Optimistic locking for concurrent edits (last write wins).
 - **(Password reset and email verification were here; added after the build: issues 025 and 026.)**
 - Restoring a cancelled event.

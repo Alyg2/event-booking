@@ -618,6 +618,20 @@ curl -s 'localhost:3000/v1/events?limit=2&cursor=eyJzY29wZSI6...'
   range replaces the upcoming default (so it can include past events).
   `from` must be before `to`. Cancelled events are included, with
   `status: "cancelled"`.
+- **Text search.** `?q=postgres library` lists the events that contain every
+  word, ignoring case, each word anywhere in the title, description or
+  location. It combines with everything above. At most 100 characters and 10
+  words; `%` and `_` are ordinary characters; an empty `q` means no filter.
+
+```sh
+curl -s 'localhost:3000/v1/events?q=jazz&from=2027-03-01T00:00:00%2B01:00'
+# %2B is a "+": in a URL, a bare + means a space
+```
+
+On the home page the same search is a form: text, a first day and a last day.
+The filters are in the page's URL (`/?q=jazz&from=2027-01-10&to=2027-01-12`),
+so a search can be shared, and reload and Back work. Days are the viewer's own,
+from midnight to midnight, and past events never show.
 
 ### Sessions (refresh tokens)
 
@@ -714,6 +728,8 @@ scale; the cache is here to show the pattern.
   the same instant in `Z`, share one key.
 - Creating, editing or cancelling an event bumps `events:list:ver` (one
   `INCR`), so the next request misses and shows the change.
+- Text searches (`?q=`) skip the cache and always ask Postgres: nearly every
+  search would be a key of its own.
 - Bookings don't invalidate it: `seatsLeft` in the list can be up to 30 s
   old. The event page is live (SSE), and the booking transaction is what
   enforces the seat limit.

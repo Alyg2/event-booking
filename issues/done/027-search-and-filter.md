@@ -25,11 +25,11 @@ Search on the home page by text and by date.
 
 ## Acceptance criteria
 
-- [ ] API tests: each field, case, several words, wildcards as text, combined with dates and cancelled events, paging with `q`, cursor from another search refused, limits, cache not used with `q`
-- [ ] Web unit tests: URL ↔ filters, day boundaries including a daylight-saving day, from after to
-- [ ] Playwright: search by text, by date, reload keeps it, Back undoes it, no match then Clear
-- [ ] Looks right at desktop and phone width; labels for screen readers
-- [ ] README, PRD and design doc updated ("date filter is API only" is no longer true)
+- [x] API tests: each field, case, several words, wildcards as text, combined with dates and cancelled events, paging with `q`, cursor from another search refused, limits, cache not used with `q`
+- [x] Web unit tests: URL ↔ filters, day boundaries including a daylight-saving day, from after to
+- [x] Playwright: search by text, by date, reload keeps it, Back undoes it, no match then Clear
+- [x] Looks right at desktop and phone width; labels for screen readers
+- [x] README, PRD and design doc updated ("date filter is API only" is no longer true)
 
 ## Blocked by
 
@@ -39,3 +39,16 @@ None.
 
 - User story 3, now with a screen
 - New: "As a visitor, I want to search events by text, so that I can find something I'm interested in."
+
+## Notes
+
+- API tests are in `api/src/events/search.test.ts`; the caps are 100
+  characters and 10 words.
+- The search text is in the cursor, so the longest cursor the API accepts went
+  from 512 to 2048 characters (`api/src/pagination.ts`). Without a search the
+  cursor scope is unchanged, so cursors from before the deploy keep working.
+- `web/src/search.ts` turns the URL into filters and the filters into the API's
+  query. `navigate()` and `useAddress()` (was `usePath()`) now include the
+  query string.
+- "Clear" is a button, not a link: it also moves the focus and empties the
+  form.
