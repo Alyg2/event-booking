@@ -99,16 +99,23 @@ export function isPlainLeftClick(event: ClickLike): boolean {
 // fire our own; the app listens for both it and the back button's popstate.
 const NAVIGATE_EVENT = "app:navigate";
 
-export function navigate(path: string): void {
-  if (path === window.location.pathname) return;
-  window.history.pushState(null, "", path);
+// `to` is a path with its query string, if it has one: "/" and "/?q=jazz" are
+// different places. keepScroll is for a change within the same page.
+export function navigate(to: string, { keepScroll = false } = {}): void {
+  if (to === currentAddress()) return;
+  window.history.pushState(null, "", to);
   // A new page starts at the top, as after a normal page load. (Back and
   // forward don't come through here: the browser restores their position.)
-  window.scrollTo(0, 0);
+  if (!keepScroll) window.scrollTo(0, 0);
   window.dispatchEvent(new Event(NAVIGATE_EVENT));
 }
 
-export function onPathChange(listener: () => void): () => void {
+// Where we are: "/events/42" or "/?q=jazz".
+export function currentAddress(): string {
+  return window.location.pathname + window.location.search;
+}
+
+export function onAddressChange(listener: () => void): () => void {
   window.addEventListener("popstate", listener);
   window.addEventListener(NAVIGATE_EVENT, listener);
   return () => {

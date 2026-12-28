@@ -27,6 +27,7 @@ const FIELD_LABELS: Record<string, string> = {
   location: "Location",
   startsAt: "Start time",
   totalSeats: "Number of seats",
+  q: "Search text",
 };
 
 // One problem, "startsAt: Must be in the future", as a sentence.

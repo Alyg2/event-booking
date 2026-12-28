@@ -1,4 +1,5 @@
 import { apiRequest, type ApiResult } from "./api";
+import type { EventQuery } from "./search";
 
 // What GET /v1/events/:id returns. Timestamps are ISO 8601 UTC strings.
 export type PublicEvent = {
@@ -33,11 +34,17 @@ export function getEvent(id: string, fetchFn?: typeof fetch): Promise<ApiResult<
 // One page of a list endpoint. nextCursor null = this was the last page.
 export type ListPage<T> = { data: T[]; nextCursor: string | null };
 
-// GET /v1/events: upcoming events, soonest first. null = the first page;
-// otherwise the nextCursor of the page before.
-export function listEvents(cursor: string | null, fetchFn?: typeof fetch): Promise<ApiResult<ListPage<PublicEvent>>> {
-  const query = cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`;
-  return apiRequest<ListPage<PublicEvent>>(`/v1/events${query}`, { fetchFn });
+// GET /v1/events: the events that match, soonest first ({} = all upcoming
+// ones). cursor null = the first page; otherwise the nextCursor of the page
+// before, with the same query.
+export function listEvents(
+  { query, cursor }: { query: EventQuery; cursor: string | null },
+  fetchFn?: typeof fetch,
+): Promise<ApiResult<ListPage<PublicEvent>>> {
+  const params = new URLSearchParams(query);
+  if (cursor !== null) params.set("cursor", cursor);
+  const search = params.toString();
+  return apiRequest<ListPage<PublicEvent>>(`/v1/events${search && `?${search}`}`, { fetchFn });
 }
 
 // "Load more": put the next page after the events already shown. The API's

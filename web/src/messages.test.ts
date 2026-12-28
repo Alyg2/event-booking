@@ -11,6 +11,12 @@ describe("friendlyMessage", () => {
     );
   });
 
+  it("names the search box", () => {
+    expect(friendlyMessage("VALIDATION_FAILED", "q: Must be at most 10 words")).toBe(
+      "Search text must be at most 10 words.",
+    );
+  });
+
   it("names the field but hides wording it doesn't know", () => {
     expect(friendlyMessage("VALIDATION_FAILED", "totalSeats: Invalid input: expected number, received null")).toBe(
       "Please check the number of seats.",

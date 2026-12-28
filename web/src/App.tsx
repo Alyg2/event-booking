@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { onSessionEnded } from "./api";
 import { fetchMe, logOut, restoreSession, type User } from "./auth";
 import { fetchHealth, systemStatus, type Health } from "./health";
-import { Link, usePath } from "./Link";
+import { Link, useAddress } from "./Link";
 import { EditEventPage } from "./pages/EditEventPage";
 import { EventPage } from "./pages/EventPage";
 import { ForgotPasswordPage } from "./pages/ForgotPasswordPage";
@@ -27,16 +27,20 @@ export function App() {
   const [sessionChecked, setSessionChecked] = useState(false);
   // Something about the session the user must know, on whatever page they are.
   const [notice, setNotice] = useState<"sessionEnded" | "logOutFailed" | null>(null);
-  const path = usePath();
+  const { path, search } = useAddress();
   const route = matchRoute(path);
   // The last page before logging in, to go back to after logging in: whoever
   // clicked "Log in to book a seat" wants that event, not the home page.
+  // With its query string: a search is still there when you come back.
   const returnTo = useRef("/");
 
   useEffect(() => {
     document.title = pageTitle(route);
-    if (!NEVER_RETURN_TO.includes(route.name)) returnTo.current = path;
   }, [path]);
+
+  useEffect(() => {
+    if (!NEVER_RETURN_TO.includes(route.name)) returnTo.current = path + search;
+  }, [path, search]);
 
   useEffect(
     () =>
@@ -159,7 +163,7 @@ export function App() {
         {user && !user.emailVerified && route.name !== "verifyEmail" && (
           <VerifyEmailBanner key={user.id} email={user.email} />
         )}
-        {route.name === "home" && <HomePage />}
+        {route.name === "home" && <HomePage search={search} />}
         {route.name === "login" && <LoginPage user={user} sessionChecked={sessionChecked} onLoggedIn={handleLoggedIn} />}
         {route.name === "forgotPassword" && <ForgotPasswordPage />}
         {route.name === "resetPassword" && <ResetPasswordPage onReset={() => void handlePasswordReset()} />}

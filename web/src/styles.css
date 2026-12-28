@@ -274,6 +274,12 @@ main > * {
   scroll-margin-top: 1rem;
 }
 
+/* The home page's heading gets focus from code after a search. It isn't a
+   control, so it needs no ring. */
+.section-heading:focus {
+  outline: none;
+}
+
 .notice {
   display: flex;
   flex-wrap: wrap;
@@ -471,6 +477,60 @@ input:focus-visible,
 textarea:focus-visible {
   border-color: var(--brand);
   outline-offset: 0;
+}
+
+/* The home page's search: one row, or on a narrow screen the text, the two
+   dates and the buttons below each other. */
+.search-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem 0.75rem;
+  margin-bottom: 1.25rem;
+  padding: 1rem;
+}
+
+.search-text,
+.search-actions {
+  grid-column: 1 / -1;
+}
+
+.search-actions {
+  display: flex;
+  gap: 0.75rem;
+}
+
+.search-actions .button-primary {
+  flex: 1;
+}
+
+/* Browsers draw date inputs a little taller, which would push the labels in
+   the row out of line. */
+.search-form input {
+  height: 2.75rem;
+}
+
+/* A very small phone: two dates next to each other don't fit. */
+@media (max-width: 22rem) {
+  .search-form label {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 56rem) {
+  .search-form {
+    grid-template-columns: minmax(0, 1fr) 11rem 11rem auto;
+    align-items: end;
+    padding: 1.25rem;
+  }
+
+  .search-text,
+  .search-actions {
+    grid-column: auto;
+  }
+}
+
+.search-outcome {
+  margin-bottom: 1rem;
 }
 
 .auth-forms {
