@@ -577,39 +577,40 @@ Good to know:
 
 ## 024 Sending email
 
-The code is ready and sends nothing until you do this. It takes about ten
-minutes, costs nothing and needs no domain. Do it after `more-features` is
-merged and live. I couldn't read all of Brevo's help pages, so a menu name may
-differ a little: look for the words in bold.
+**Steps 1 to 6 are done (28 Dec 2026):** the sender is verified, the IP
+blocking is off, and the three variables are saved in Render. They take effect
+with the next deploy, i.e. when `more-features` is merged. What's left: steps
+7 to 9 after that deploy, and step 10 on your computer. The done steps stay
+here in case you ever have to repeat them.
 
-**In Brevo**
+**In Brevo** (done)
 
-1. **Sign up** at https://www.brevo.com, on the **Free** plan (300 emails a
+1. ✅ **Sign up** at https://www.brevo.com, on the **Free** plan (300 emails a
    day). Confirm your address with the email they send. They may ask for a
    name, a postal address or a phone number, and may review a new account
    before it can send.
-2. **Add the sender.** Open the account menu (top right) → **Settings** →
+2. ✅ **Add the sender.** Open the account menu (top right) → **Settings** →
    **Senders** (it may be called "Senders, domains & dedicated IPs") → **Add a
    sender**. Name: `Event booking`. Email: `<an address you can read>`. People
    who get our emails may see it, so use one you don't mind showing.
-3. **Verify it**: Brevo emails a code to that address; type it in. The sender
+3. ✅ **Verify it**: Brevo emails a code to that address; type it in. The sender
    should then show as **verified**. If you signed up with the same address, it
    may already be there and verified. Ignore any suggestion to "authenticate a
    domain": that needs a domain you own.
-4. **Create the API key.** Account menu → **Settings** → **SMTP & API** →
+4. ✅ **Create the API key.** Account menu → **Settings** → **SMTP & API** →
    **API keys** → **Generate a new API key**, name it `event-booking`. Copy it
    now, because it's shown only once. Take the *API key*, not the *SMTP key*:
    they are different and the SMTP one won't work here.
-5. **Turn off the blocking of unknown IP addresses.** Account menu →
+5. ✅ **Turn off the blocking of unknown IP addresses.** Account menu →
    **Settings** → **Security** → **Authorized IPs** → deactivate the blocking
    for API keys. Why: Brevo can refuse calls from addresses it hasn't seen,
    and a free Render server has no fixed outgoing address, so email would work
    one day and fail the next. The cost: anyone who steals the key can use it
    from anywhere, so keep it only in Render.
 
-**In Render** (not GitHub: only the running server sends email)
+**In Render** (done; not GitHub: only the running server sends email)
 
-6. Your service → **Environment** → add these three together, then save and let
+6. ✅ Your service → **Environment** → add these three together, then save and let
    Render deploy. Together, because the server refuses to start with a key but
    no `EMAIL_FROM` or `APP_URL` (the old version keeps running if that
    happens).
@@ -621,7 +622,7 @@ differ a little: look for the words in bold.
    GitHub variable from 023, but GitHub and Render don't share settings, so it
    has to be in both.
 
-**Check it works**
+**Check it works** (after the deploy)
 
 7. Render → **Logs**: at startup it should say `email is on: Brevo`. If it says
    `email is off`, the key isn't set.
@@ -692,3 +693,28 @@ Decisions to confirm:
 - The email doesn't greet people by display name: whoever signed up chose that
   name, and could use someone else's address to send them their own text.
 - An access token handed out before the reset works for up to 15 more minutes.
+
+## 026 Email verification
+
+Nothing to set up beyond 024. From this version on, **a new account can create
+events only after opening the link in its email**, so do the checks of 024
+(steps 7 to 9) soon after the deploy.
+
+1. **On your computer**: `npm run migrate -w api` (new column), and make sure
+   step 10 of 024 is done. Without `EMAIL_FILE_DIR` there is no link to open,
+   so an account you sign up locally can't create events. Accounts you already
+   have keep working.
+2. **On the live site**: sign up with a real inbox of yours, check the banner,
+   open the email, press the button, and create an event.
+
+Decisions to confirm:
+
+- **Unconfirmed users can do everything except create events.** The reasons
+  are in `docs/design.md`, "Confirming an email address". The stricter
+  alternative (no login before confirming) would put an inbox between a
+  visitor and their first booking.
+- The demo account `demo@example.com` counts as confirmed, so visitors can
+  still try creating events with it.
+- `POST /v1/auth/verify-email` is limited to 20 an hour per IP, like the reset.
+- `npm run demo:lb` confirms its own demo user directly in your local
+  database, because it runs without email.

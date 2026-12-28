@@ -30,11 +30,11 @@ Why: publishing puts content in front of everyone and makes the app send email t
 
 ## Acceptance criteria
 
-- [ ] Migration, backward compatible; seed updated
-- [ ] API tests for each rule above, including sign-up when the sender fails
-- [ ] Banner, resend, verify page, create-event explanation
-- [ ] Playwright: sign up → banner → can't create → open the email → confirm → create an event; resend makes the first link useless. Existing tests that create events use a verified account made through the real flow
-- [ ] README, PRD and design doc updated
+- [x] Migration, backward compatible; seed updated
+- [x] API tests for each rule above, including sign-up when the sender fails
+- [x] Banner, resend, verify page, create-event explanation
+- [x] Playwright: sign up → banner → can't create → open the email → confirm → create an event; resend makes the first link useless. Existing tests that create events use a verified account made through the real flow
+- [x] README, PRD and design doc updated
 
 ## Blocked by
 
@@ -43,3 +43,19 @@ Why: publishing puts content in front of everyone and makes the app send email t
 ## User stories addressed
 
 New: "As a visitor, I want events to come from people with a confirmed address, so that the list isn't full of spam."
+
+## Notes
+
+- `requireVerifiedEmail(auth)` (`api/src/auth/middleware.ts`) runs after
+  `requireAuth` and the rate limit, before the body is checked. For 028:
+  "address verified" is `users.email_verified_at IS NOT NULL`.
+- `useTestApp().createUser()` makes verified users; pass
+  `emailVerified: false` for the other kind.
+- `e2e/accounts.ts` has `createVerifiedAccount` (uses the real email) and
+  `linkInEmail(address, path, previous?)`.
+- `web/src/useLinkToken.ts` is shared by the reset and confirmation pages.
+- `api.ts` refreshes an expired access token for `/v1/auth/resend-verification`
+  too; it skips the other `/v1/auth/*` paths.
+- Added beyond the decisions: `verify-email` is limited to 20 an hour per IP;
+  a tab you come back to asks again whether the address is confirmed;
+  `scripts/lb-demo.mjs` confirms its demo user in the local database.

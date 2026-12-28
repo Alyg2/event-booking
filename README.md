@@ -117,7 +117,7 @@ instead of libraries, so every part can be explained.
 api/                 Express API (npm workspace)
   migrations/        numbered .sql files (the schema)
   src/auth/          sign-up, login, refresh-token rotation, password reset,
-                     auth middleware
+                     email confirmation, auth middleware
   src/events/        events service, routes and schemas
   src/bookings/      booking gate, idempotency keys, cancel, My bookings
   src/email/         sending email: Brevo, files (development) or off
@@ -191,7 +191,8 @@ origin, as in production.
 **Emails** aren't sent in development. With `EMAIL_FILE_DIR=.emails` (in
 `.env.example`) each one becomes a text file in `api/.emails/`: open the
 newest to follow its link. Without any email setting the app still runs and
-warns once at startup that email is off.
+warns once at startup that email is off; a new account then can't confirm its
+address, so it can't create events.
 
 If the API refuses to start, it prints which environment variables are missing
 or invalid (never their values).
@@ -209,8 +210,8 @@ npm run test:e2e    # the main flows in a real browser (Playwright)
 
 The end-to-end tests (`e2e/`) need a browser once: `npx playwright install
 chromium`. They build the web app, start the real API on port 3200 and click
-through sign up, log in, log out, a forgotten password, booking, cancelling, a full event and
-editing, each at desktop and phone size. They use their own database
+through sign up, confirming the email address, log in, log out, a forgotten
+password, booking, cancelling, a full event and editing, each at desktop and phone size. They use their own database
 (`event_booking_e2e_test`, rebuilt on every run) and Redis database 2, and
 emails are written to `e2e/.emails/`, never sent.
 
@@ -451,8 +452,8 @@ Everything is under `/v1`, JSON in and out. Protected routes need
 A body, query or path parameter that fails its schema is
 `400 VALIDATION_FAILED`; a body that isn't valid JSON is `400 INVALID_JSON`;
 an unexpected failure is `500 INTERNAL_ERROR` (details only in the server
-log). The rate-limited endpoints (sign-up, login, refresh, both password reset ones, booking,
-creating an event) can also answer `429 RATE_LIMITED` with `Retry-After`
+log). The rate-limited endpoints (sign-up, login, refresh, both password reset ones,
+both email confirmation ones, booking, creating an event) can also answer `429 RATE_LIMITED` with `Retry-After`
 (see [Rate limits](#rate-limits)). Every list endpoint uses cursor
 pagination (see [Lists and pagination](#lists-and-pagination)).
 
@@ -460,14 +461,16 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 | ---------------------- | ----------------------------------------------------------------------------------------------------- |
 | `GET /v1/health`       | `200 { "db": "ok", "redis": "ok" \| "degraded", "instance": "api-1" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down. `instance` is the server that answered (`INSTANCE_ID`, else the hostname) |
 | `GET /v1/health/live`  | `200 { "status": "ok", "instance": "api-1" }` whenever the server is running. Never touches Postgres or Redis. For the keep-alive job and Render's health check |
-| `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }` + refresh cookie + `Location: /v1/me`. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
+| `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }` + refresh cookie + `Location: /v1/me`; a confirmation link is emailed after the response. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
 | `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
 | `POST /v1/auth/refresh` | Needs the refresh cookie. `200 { accessToken }` + a rotated cookie. `401 UNAUTHENTICATED` (and the cookie is cleared) if it is missing, unknown, expired or reused |
 | `POST /v1/auth/logout` | Revokes the refresh cookie's token and clears the cookie. Always `204` |
 | `POST /v1/auth/forgot-password` | Body `{ email }`. Always `202` with the same body, whether or not the email has an account; if it has, a reset link is emailed after the response. `400 VALIDATION_FAILED` (not an email address) |
 | `POST /v1/auth/reset-password` | Body `{ token, password }`, the token from the link. `204`: the password is changed and every session of the user ends (it doesn't log you in). `400 VALIDATION_FAILED` (password rules; the link still works), `400 INVALID_RESET_TOKEN` (unknown, expired, used or replaced alike) |
+| `POST /v1/auth/verify-email` | Body `{ token }`, the token from the link. `204`: the email address is confirmed (no login needed, and it doesn't log you in). `400 VALIDATION_FAILED`, `400 INVALID_VERIFICATION_TOKEN` (unknown, expired, used or replaced alike) |
+| `POST /v1/auth/resend-verification` | Needs a token. No body. `202`: a new link is emailed after the response, and older ones stop working. The same `202` if the address is already confirmed; then nothing is sent. `401 UNAUTHENTICATED` |
 | `GET /v1/me`           | Needs `Authorization: Bearer <accessToken>`. `200` user. `401 UNAUTHENTICATED` if the token is missing, invalid or expired |
-| `POST /v1/events`      | Needs a token. Body `{ title, description?, location, startsAt, totalSeats }`. `201` event + `Location: /v1/events/:id`. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED` |
+| `POST /v1/events`      | Needs a token and a confirmed email address. Body `{ title, description?, location, startsAt, totalSeats }`. `201` event + `Location: /v1/events/:id`. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 EMAIL_NOT_VERIFIED` (checked before the body) |
 | `GET /v1/events`       | Public. Query `limit` (1 to 50, default 20), `cursor`, `from`, `to`. `200 { data, nextCursor }`, events ordered by start time. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR` |
 | `GET /v1/events/:id`   | Public. `200` event. `404 EVENT_NOT_FOUND`; `400 VALIDATION_FAILED` if the id isn't a positive whole number in range |
 | `GET /v1/events/:id/stream` | Public. Live seat count as Server-Sent Events (see "Live seat count" below). `200 text/event-stream` that stays open. `404 EVENT_NOT_FOUND` and `400 VALIDATION_FAILED` as normal JSON errors, before the stream starts |
@@ -481,8 +484,8 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 | `GET /v1/events/:id/bookings/mine` | Needs a token. `200 { "booking": <your active booking> }`, or `200 { "booking": null }` if you hold none. Lets the event page show "Cancel booking" after a reload. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `404 EVENT_NOT_FOUND` |
 | `GET /v1/me/bookings`  | Needs a token. Your bookings (active and cancelled), one tab at a time: `when=upcoming` (default; events not yet started, soonest first) or `when=past` (started events, most recent first); ties by booking id. Query `limit` (1 to 50, default 20), `cursor` (only valid for the same tab and user). Each item: `{ id, status, createdAt, cancelledAt, event: { id, title, startsAt, location, status }, eventCancelled, detailsChanged }`; `detailsChanged` is true when the event's time or location changed after you booked (title or description edits don't count). `200 { data, nextCursor }`. `400 VALIDATION_FAILED` (e.g. `when=all`), `400 INVALID_CURSOR`, `401 UNAUTHENTICATED` |
 
-`user` is `{ id, email, displayName, createdAt }` (`createdAt` is an ISO
-8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
+`user` is `{ id, email, displayName, emailVerified, createdAt }` (`createdAt`
+is an ISO 8601 UTC string). Emails are trimmed and stored lowercased. Passwords are
 8 characters to 72 bytes (bcrypt's limit) and not one of the most common
 passwords (`api/src/auth/common-passwords.ts`, following NIST SP 800-63B: a
 blocklist instead of composition rules); display names 1 to 50
@@ -509,6 +512,9 @@ Try it with curl while `npm run dev -w api` is running:
 curl -s -X POST localhost:3000/v1/auth/signup -H 'Content-Type: application/json' \
   -d '{"email":"you@example.com","password":"correct horse","displayName":"You"}'
 curl -s localhost:3000/v1/me -H "Authorization: Bearer <accessToken from above>"
+# The token is after the # of the link in the newest file in api/.emails/
+curl -si -X POST localhost:3000/v1/auth/verify-email -H 'Content-Type: application/json' \
+  -d '{"token":"<token from the email>"}'
 curl -si -X POST localhost:3000/v1/events -H "Authorization: Bearer <accessToken>" \
   -H 'Content-Type: application/json' \
   -d '{"title":"Jazz night","location":"The Blue Room","startsAt":"2027-01-15T19:30:00+01:00","totalSeats":40}'
@@ -646,6 +652,19 @@ curl -s 'localhost:3000/v1/events?limit=2&cursor=eyJzY29wZSI6...'
   `api/.emails/` and follow its link. The demo account can't be reset on the
   live site: we never send mail to `example.com`.
 
+### Confirming an email address
+
+- Sign-up emails a link, `/verify-email#<token>`: once, for 24 hours, only the
+  newest one counts, stored as a hash in the same `email_tokens` table. A
+  button on that page confirms; opening it is not enough, because mail
+  scanners open links too.
+- Until then a banner offers **Resend email**, and you can do everything
+  except create events (`403 EMAIL_NOT_VERIFIED`). Why this split:
+  [docs/design.md](docs/design.md#confirming-an-email-address).
+- A password reset by email confirms the address as well.
+- Accounts from before this feature and the seeded demo users count as
+  confirmed.
+
 ### Live seat count (Server-Sent Events)
 
 `GET /v1/events/:id/stream` keeps the connection open and sends one message
@@ -716,6 +735,8 @@ instance shares the same counters.
 | `POST /v1/auth/forgot-password` | client IP, every attempt      | 10 / hour      |
 | `POST /v1/auth/forgot-password` | email, with or without account | 3 / hour      |
 | `POST /v1/auth/reset-password` | client IP, every attempt       | 20 / hour      |
+| `POST /v1/auth/verify-email`   | client IP, every attempt       | 20 / hour      |
+| `POST /v1/auth/resend-verification` | user (from the access token) | 3 / hour    |
 | `POST /v1/events/:id/bookings` | user (from the access token)   | 10 / minute    |
 | `POST /v1/events`              | user (from the access token)   | 10 / hour      |
 
@@ -724,7 +745,7 @@ instance shares the same counters.
   window is :00 to :15, :15 to :30, ...).
 - The per-user limits run after the token check: a request without a valid
   token is a `401` and isn't counted. Every authenticated request counts,
-  whatever its outcome (`409`, `400`, and idempotent replays with the same
+  whatever its outcome (`409`, `400`, `403`, and idempotent replays with the same
   `Idempotency-Key` too).
 - The web app turns `RATE_LIMITED` into "Too many requests, try again in N
   seconds." using `Retry-After` (on the Book button, the create-event form

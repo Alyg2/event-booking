@@ -33,6 +33,8 @@ minimal React front end of five screens.
   updates live.
 - Anyone can sign up with email, password and display name. Every logged-in
   user can both organize events and book seats; there are no roles in v1.
+  **(changed after the build, issue 026: creating events needs a confirmed
+  email address.)**
 - Organizers create, edit and cancel their own events and see their attendee
   list. Cancelled events stay visible with a "Cancelled" badge; nothing is
   ever hard-deleted.
@@ -113,6 +115,7 @@ minimal React front end of five screens.
 53. As a reviewer, I want a design doc explaining the trade-offs and what would change at 100x users, so that I can judge the engineering reasoning.
 54. **(added after the build: issue 023)** As a visitor, I want the site to open quickly even if nobody has used it for a while.
 55. **(added after the build: issue 025)** As a user who forgot my password, I want a reset link by email, so that I can get back in.
+56. **(added after the build: issue 026)** As a visitor, I want events to come from people with a confirmed address, so that the list isn't full of spam.
 
 ## Implementation Decisions
 
@@ -126,7 +129,7 @@ minimal React front end of five screens.
 ### Deep modules (each with a small interface, tested in isolation)
 
 1. **Migration runner.** Interface: "migrate this database from this folder". Runs numbered `.sql` files in order, each in its own transaction, records them in `schema_migrations`, and holds `pg_advisory_lock` on one dedicated connection for the whole run. Forward-only. Used by CI, by tests to build the test schema, and by deploy.
-2. **Auth service.** Interface: sign up, log in, refresh, log out, verify access token; takes a clock for expiry logic. Owns bcrypt hashing (with a dummy-hash comparison when the user doesn't exist), JWT access tokens (`jose`, HS256 pinned, 15 minutes, claims: user id), and opaque refresh tokens (random 256-bit, stored as SHA-256 hash, 7 days, rotated on every use, grouped in families). **(added after the build: issue 025, password reset, with single-use email tokens.)**
+2. **Auth service.** Interface: sign up, log in, refresh, log out, verify access token; takes a clock for expiry logic. Owns bcrypt hashing (with a dummy-hash comparison when the user doesn't exist), JWT access tokens (`jose`, HS256 pinned, 15 minutes, claims: user id), and opaque refresh tokens (random 256-bit, stored as SHA-256 hash, 7 days, rotated on every use, grouped in families). **(added after the build: issue 025, password reset, with single-use email tokens; issue 026, email confirmation with the same tokens.)**
 3. **Booking service.** Interface: book (user, event, idempotency key, request body) and cancel booking (user, booking). Owns the transaction: idempotency-key insert first, then the conditional seat `UPDATE`, then the booking insert; maps database errors to domain errors. **(changed during build: there is no request-body parameter, because the booking POST takes no body; cancel locks the event row first, then updates the booking, the same lock order as booking, to avoid a deadlock between cancel and rebook.)**
 4. **Events service.** Interface: create, edit, cancel, get one, list (public, mine), list attendees. All public reads go through one place so visibility rules can't be forgotten. Every change to an event row increments `version` in the same `UPDATE`.
 5. **Cursor pagination.** Interface: encode cursor, decode cursor (validated; malformed = `INVALID_CURSOR`), build a page of `{ data, nextCursor }` by fetching `limit + 1`.
@@ -140,7 +143,7 @@ minimal React front end of five screens.
 ### Schema
 
 - All ids are `integer GENERATED ALWAYS AS IDENTITY`. **(changed during build: `integer`, not bigint, because `pg` returns bigint as a string.)**
-- `users`: id, email (unique, stored lowercased), password_hash, display_name (1–50 chars), created_at. No role column.
+- `users`: id, email (unique, stored lowercased), password_hash, display_name (1–50 chars), created_at. No role column. **(added after the build: issue 026)** `email_verified_at`, null until the address is confirmed.
 - `events`: id, organizer_id, title, description, location, starts_at (UTC timestamptz), total_seats, seats_booked (default 0), status (`scheduled` | `cancelled`), version (bigint; **changed during build: `integer`**, for the same reason as the ids; 2 billion changes per event is plenty), details_changed_at, cancelled_at, created_at, updated_at.
   - `CHECK (total_seats BETWEEN 1 AND 10000)`, `CHECK (seats_booked >= 0 AND seats_booked <= total_seats)`.
   - Indexes matching each list order: `(starts_at, id)` for the public list; `(organizer_id, starts_at DESC, id)` for My events.
@@ -175,6 +178,7 @@ minimal React front end of five screens.
 - Authorization is authentication plus ownership. Missing or invalid token = 401. Not allowed = 403, except return 404 when a 403 would reveal that something exists (someone else's booking). **(changed during build: the codes are `UNAUTHENTICATED` for every 401 from a missing, invalid or expired access or refresh token, and `FORBIDDEN` for 403.)**
 - Login: one generic 401 `INVALID_CREDENTIALS`; bcrypt compare against a dummy hash for unknown emails. Sign-up: 409 `EMAIL_TAKEN` (accepted limitation).
 - **(added after the build: issue 025)** Forgotten password: a link by email with a single-use token (256 random bits, stored as SHA-256, 30 minutes, after the `#` of the link). Same answer and timing whether or not the email exists. The new password follows the sign-up rules. A reset revokes every refresh token of the user, including ones in the 10-second grace window, clears the email's failed-login count, and doesn't log in. The demo account can't be reset (no mail to reserved domains).
+- **(added after the build: issue 026)** Email confirmation: sign-up sends a link after responding, so it neither waits for the email nor fails with it. Token as for a reset, but 24 hours. Until it's used you can browse, log in, book and cancel, but not create events (403 `EMAIL_NOT_VERIFIED`, checked in the database, not from the token). A password reset by email also confirms the address. Accounts from before the change and the demo users count as confirmed.
 
 ### API contract (all under `/v1`)
 
@@ -186,9 +190,11 @@ minimal React front end of five screens.
 | `POST /auth/logout` | cookie | 204 | – |
 | `POST /auth/forgot-password` (added after the build: issue 025) | – | 202, always the same body | 400, 429 |
 | `POST /auth/reset-password` (added after the build: issue 025) | reset token | 204 | 400 `INVALID_RESET_TOKEN`, 429 |
-| `GET /me` | yes | 200 user | 401 `UNAUTHENTICATED` |
+| `POST /auth/verify-email` (added after the build: issue 026) | confirmation token | 204 | 400 `INVALID_VERIFICATION_TOKEN`, 429 |
+| `POST /auth/resend-verification` (added after the build: issue 026) | yes | 202, also if already confirmed | 401, 429 |
+| `GET /me` | yes | 200 user (added after the build, issue 026: `emailVerified`, also in sign-up and login) | 401 `UNAUTHENTICATED` |
 | `GET /events` | – | 200 `{ data, nextCursor }` | 400 `INVALID_CURSOR`, 400 validation |
-| `POST /events` | yes | 201 + `Location` | 400, 401, 429 |
+| `POST /events` | yes | 201 + `Location` | 400, 401, 403 `EMAIL_NOT_VERIFIED` (added after the build: issue 026), 429 |
 | `GET /events/:id` | – | 200 (includes `version`, `seatsLeft`, `status`) | 404 `EVENT_NOT_FOUND`; 400 for a malformed id (changed during build) |
 | `PATCH /events/:id` | owner | 200 | 400 (also for unknown fields; changed during build), 401, 403 `FORBIDDEN`, 404, 409 `EVENT_CANCELLED` / `EVENT_STARTED` / `SEATS_BELOW_BOOKED` |
 | `POST /events/:id/cancel` | owner | 200 | 401, 403 `FORBIDDEN`, 404, 409 `EVENT_STARTED` |
@@ -214,7 +220,7 @@ minimal React front end of five screens.
 
 ### Rate limits (fixed window, Redis)
 
-- Login per IP 20/min; login per email (failures only) 5/15 min; sign-up per IP 5/hour; refresh per IP 30/min; booking per user 10/min; event creation per user 10/hour. **(added after the build: issue 025)** Forgot password per IP 10/hour and per email 3/hour (unknown emails count too); reset password per IP 20/hour.
+- Login per IP 20/min; login per email (failures only) 5/15 min; sign-up per IP 5/hour; refresh per IP 30/min; booking per user 10/min; event creation per user 10/hour. **(added after the build: issue 025)** Forgot password per IP 10/hour and per email 3/hour (unknown emails count too); reset password per IP 20/hour. **(added after the build: issue 026)** Confirming an address per IP 20/hour; a new confirmation link per user 3/hour.
 - Client IP via Express `trust proxy` set to `TRUST_PROXY_HOPS`, never `true`.
 - **(changed during build:)** Windows are aligned to the clock. Per-user limits run after the token check: unauthenticated requests are 401 and not counted, and every authenticated request counts whatever its outcome, idempotent replays included. The per-email login attempt is counted before bcrypt runs, and a successful login resets that email's failure count.
 
@@ -223,6 +229,7 @@ minimal React front end of five screens.
 - Five screens, each with its own URL: event list (`/`), event page (`/events/:id`), log in / sign up (`/login`), My bookings (`/my-bookings`), My events (`/my-events`, with create form, cancel button and attendee list).
 - The date-range filter is API-only in v1. **(changed after the build: editing has a screen, `/events/:id/edit`, with the create form pre-filled. It sends only the fields that changed.)**
 - **(added after the build: issue 025)** `/forgot-password` and `/reset-password`, reached from the login form and from the email.
+- **(added after the build: issue 026)** `/verify-email`, reached from the email, and a "Confirm your email address" banner with **Resend email** until it's done.
 - Demo banner on every page.
 
 ### Deployment and operations
@@ -265,7 +272,7 @@ minimal React front end of five screens.
 - Admin role and moderation (designed; listed as a next step in the design doc).
 - Date-range filter UI (API only).
 - Optimistic locking for concurrent edits (last write wins).
-- Email verification. **(Password reset was here too; added after the build: issue 025.)**
+- **(Password reset and email verification were here; added after the build: issues 025 and 026.)**
 - Restoring a cancelled event.
 - Monitoring and alerting beyond logs.
 - Custom domain.

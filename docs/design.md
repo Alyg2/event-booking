@@ -82,7 +82,8 @@ injected so tests can check expiry without sleeping and hash quickly.
   - Trade-off vs stateless JWT refresh tokens: one database lookup per
     refresh (every 15 minutes per user), in exchange for logout and theft
     detection that actually work.
-- **Forgotten password** has its own section below.
+- **Forgotten password** and **confirming an email address** have their own
+  sections below.
 - **Authorization** is authentication plus ownership (no roles in v1),
   checked on the server for every protected route. Missing or invalid token
   = `401 UNAUTHENTICATED`; someone else's event = `403 FORBIDDEN` (events are
@@ -261,6 +262,8 @@ API instances share the same counters.
 | `POST /v1/auth/forgot-password` | client IP | 10 / hour |
 | `POST /v1/auth/forgot-password` | email, known or not | 3 / hour |
 | `POST /v1/auth/reset-password` | client IP | 20 / hour |
+| `POST /v1/auth/verify-email` | client IP | 20 / hour |
+| `POST /v1/auth/resend-verification` | user | 3 / hour |
 | `POST /v1/events/:id/bookings` | user | 10 / minute |
 | `POST /v1/events` | user | 10 / hour |
 
@@ -586,6 +589,52 @@ tokens) and `background.ts` (work after the response).
 - **It doesn't log you in**: typing the new password once shows it was typed
   right, and the endpoint stays simple.
 
+## Confirming an email address
+
+`api/src/auth/email-verification.ts`, with the same tokens as a password
+reset: 24 hours, single use, one per user, only the hash stored, after the
+`#`.
+
+**What an unconfirmed user can do:** browse, log in, book and cancel. **What
+they can't:** create events (`403 EMAIL_NOT_VERIFIED`).
+
+- *Why publishing is blocked*: an event is shown to everyone, so whoever
+  makes one should have a real, reachable address.
+- *Why booking isn't*: it is what people come for. A round trip to an inbox,
+  or a spam folder, in the middle would lose them, and a wrong address mostly
+  hurts the person who typed it. Fake accounts that hoard seats are slowed by
+  the sign-up and booking rate limits.
+
+Details:
+
+- **The rule is checked in the database, not from the access token.** A claim
+  in the token would stay "not confirmed" for up to 15 minutes after
+  confirming. The cost is one primary-key lookup per created event. The
+  address never becomes unconfirmed again, so nothing can change between the
+  check and the insert.
+- **Order of the checks**: 401, 429, 403, 400. The rate limit comes before
+  the 403, like everywhere: every request with a valid token counts. The 403
+  comes before the body is checked: no point in correcting a form you can't
+  send.
+- **Sign-up answers first and sends afterwards**, so it can't be slowed down
+  or broken by the email provider. If the email is lost, the banner offers a
+  new one.
+- **A button confirms, not opening the page.** Mail scanners and link previews
+  open links, and that would use up the token before the person sees it. A
+  `GET` shouldn't change anything anyway.
+- **Using the token and marking the user are one transaction**, locking the
+  token's row and then the user's, the same order as a password reset. Two
+  transactions that lock the same rows in the same order can't deadlock.
+- **A password reset confirms the address too**: opening that link proves the
+  same thing, access to the mailbox.
+- **The migration** adds a nullable column, so the version that was running
+  keeps working, and marks everyone who already had an account as confirmed.
+  Someone who signs up through the old version in between is simply
+  unconfirmed and can ask for a link.
+- **In the browser**, the banner goes away without a reload: the page asks for
+  `/v1/me` again after confirming, and a tab you come back to does the same,
+  because mail programs open links in a new one.
+
 ## Public demo without moderation
 
 v1 has no admin role, so nobody can remove an event. Spam on the public demo
@@ -602,7 +651,8 @@ is bounded instead:
   nothing is lost). It shares the deploy's concurrency group, so it never
   runs mid-deploy. This also clears expired idempotency keys and refresh
   tokens. Every page shows a banner saying the demo resets nightly.
-- Event creation is rate-limited to 10 per hour per user.
+- Event creation is rate-limited to 10 per hour per user, and needs a
+  confirmed email address.
 - Next step: an admin role with soft removal (`status = 'removed'`, hidden
   from public reads, `removed_by` / `removed_at` kept). It was designed and
   then cut from v1 because no other feature needed a role.
@@ -628,7 +678,9 @@ is bounded instead:
 ## Known limitations
 
 - **Sign-up reveals registered emails.** `409 EMAIL_TAKEN` confirms an account
-  exists. Accepted for v1 because the alternative needs email verification; rate limiting slows bulk probing. Login does not leak this:
+  exists. The way to hide it is to answer "check your inbox" for every address
+  and only log people in after they confirm; that would make everybody wait for
+  an email before their first booking. Rate limiting slows bulk probing. Login does not leak this:
   it returns one generic error and equalizes timing with a dummy bcrypt check.
 - **Concurrent edits: last write wins.** Two organizers' tabs editing at once
   silently overwrite each other's fields.
@@ -650,6 +702,9 @@ is bounded instead:
   nginx setup of issue 022, not in production.
 - **UI checked by hand.** Only the front end's logic has automated tests.
 - **No monitoring or alerting** beyond JSON logs.
+- **Email off means no new organizers.** Without a working email provider, new
+  accounts can't confirm their address, so they can't create events. The demo
+  account and older ones still can.
 - **Email without a domain** may land in spam, is limited to 300 a day, and
   bounces aren't noticed (see "Sending email").
 
@@ -700,8 +755,7 @@ not something to build in advance.
   sent from an outbox table written in the same transaction as the change
   (so an email is never sent for a change that rolled back, nor lost for one
   that committed).
-- **Admin moderation**: the designed `removed` status and an admin role, plus
-  email verification so sign-up can stop revealing registered emails.
+- **Admin moderation**: the designed `removed` status and an admin role.
 - **Tests**: per-worker test databases (one `event_booking_test_N` per Vitest
   worker, built by the same runner) so test files run in parallel; and a
   load test (e.g. k6) of the booking gate and the list before trusting any
