@@ -103,7 +103,7 @@ minimal React front end of five screens.
 43. As the operator, I want booking to be impossible to overbook even under concurrent requests, proven by an automated concurrency test, so that I can demonstrate correctness.
 44. As the operator, I want login, sign-up, refresh, booking and event creation rate-limited, returning 429 with Retry-After, so that the app resists abuse.
 45. As the operator, I want the rate limiter and cache to keep working (fail open, with a warning log) when Redis is down, so that a Redis outage doesn't take the site down.
-46. As the operator, I want `/v1/health` to fail only when the database is down and to report Redis as degraded, so that the platform doesn't pull a healthy server.
+46. As the operator, I want `/v1/health` to fail only when the database is down and to report Redis as degraded, so that the platform doesn't pull a healthy server. **(changed after the build: the platform now checks `/v1/health/live`, which only says the server is running; `/v1/health` itself is unchanged.)**
 47. As the operator, I want every error response in one JSON format, so that clients handle errors consistently.
 48. As the operator, I want passwords, tokens and authorization headers never written to logs, so that logs are safe to read and share.
 49. As the operator, I want CI to run typecheck and tests on every push and to deploy main only after migrations succeed, so that broken code never reaches production.
@@ -111,6 +111,7 @@ minimal React front end of five screens.
 51. As the operator, I want the demo data wiped and reseeded every night, so that spam never survives longer than a day.
 52. As a reviewer (recruiter or interviewer), I want a README with screenshots, an architecture diagram and a demo login, so that I can understand and try the app in minutes.
 53. As a reviewer, I want a design doc explaining the trade-offs and what would change at 100x users, so that I can judge the engineering reasoning.
+54. **(added after the build: issue 023)** As a visitor, I want the site to open quickly even if nobody has used it for a while.
 
 ## Implementation Decisions
 
@@ -223,6 +224,7 @@ minimal React front end of five screens.
 - GitHub Actions on `main`: typecheck, tests (Postgres and Redis service containers), migrations against Neon, Render deploy hook, poll deploy status and fail the workflow on failure. `concurrency: deploy-main`.
 - Every migration must work with the code already running (expand/contract for renames and drops).
 - Nightly GitHub Action at 03:00 UTC truncates data tables and reseeds; this also clears expired idempotency keys and refresh tokens. **(changed during build: it runs migrations first, truncates and seeds in one transaction, and shares the deploy's `deploy-main` concurrency group. The list cache is not cleared, so for up to 30 s the old list may show.)**
+- **(added after the build: issue 023)** A GitHub Action calls `GET /v1/health/live` every 10 minutes so Render's free server doesn't sleep. The endpoint touches neither Postgres nor Redis, so Neon can still sleep. The address is the repository variable `APP_URL`.
 - Seed script (idempotent): about 8 realistic upcoming events from two demo organizers, some bookings, one event with 1 seat left, and a demo attendee login. **(changed during build: 8 events dated 2 to 21 days after the run; only the demo attendee `demo@example.com` / `demo-password` can log in, since organizers and seeded attendees get a random, never-stored password; re-running replaces only the demo organizers' events and their bookings.)**
 - **(changed during build:)** CI also builds the Docker image on every push (`image` job), so a broken Dockerfile shows before `main`.
 - Environment variables (all in `.env.example`): `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `TRUST_PROXY_HOPS`, `PORT` **(changed during build: plus optional `WEB_DIST_DIR`, set by the Docker image)**. CI-only secrets: Render deploy hook URL, Render API key and service id **(changed during build: plus `NEON_DATABASE_URL` for migrations and the nightly reset)**.

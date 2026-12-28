@@ -395,9 +395,11 @@ and `openStream(eventId, res)`, in `api/src/live.ts`; the browser side is
   leak a credential.
 - **`/v1/health`**: `200 { db: "ok", redis: "ok" | "degraded", instance }`,
   `503` only when Postgres is down. `instance` names the server that answered
-  (`INSTANCE_ID`, else the hostname), so load balancing is visible (issue 022). The platform restarts or pulls a server whose health
-  check fails; Redis being down shouldn't do that, since the app works
-  without it.
+  (`INSTANCE_ID`, else the hostname), so load balancing is visible (issue 022). Redis being down doesn't make a server unhealthy, since the app
+  works without it.
+- **`/v1/health/live`**: `200 { status: "ok", instance }` whenever the process
+  is running, touching neither Postgres nor Redis. This is the one the
+  platform polls (see "Keeping the free tier awake").
 - `helmet` sets the security headers; an SPA fallback returns `index.html`
   for any non-`/v1` GET that isn't a static file, while unknown `/v1` paths
   still get the JSON 404.
@@ -436,8 +438,9 @@ would need a library outside the approved list).
   dependencies only, runs as the unprivileged `node` user) on Render's free
   tier, Neon Postgres (direct connection, because the migration runner's
   advisory lock needs a real session, which a transaction-mode pooler
-  doesn't give), Upstash Redis over TLS. Free tiers sleep when idle, so the
-  first request can take about a minute. Production runs one instance.
+  doesn't give), Upstash Redis over TLS. Free tiers sleep when idle, and
+  waking Render takes about a minute, so a scheduled job keeps it awake (next
+  section). Production runs one instance.
 - **Pipeline** (`.github/workflows/ci.yml`): every push runs typecheck and
   tests (Postgres and Redis service containers) and builds the image. On
   `main` only: migrate Neon → trigger Render's deploy hook → poll Render's
@@ -447,6 +450,45 @@ would need a library outside the approved list).
   `concurrency: deploy-main` stops pipelines from overlapping.
 - Secrets live only in Render's environment and GitHub Actions secrets;
   `.env` is git-ignored and `.dockerignore` keeps it out of the image.
+
+## Keeping the free tier awake
+
+Render's free server sleeps after 15 minutes without traffic, and the next
+visitor waits about a minute. `.github/workflows/keep-alive.yml` calls the
+site every 10 minutes so that doesn't happen.
+
+**Two health checks, two questions.**
+
+- **Liveness**, `GET /v1/health/live`: "is this process running and
+  answering?" It touches nothing else. Render's Health Check Path and the
+  keep-alive job use it.
+- **Readiness**, `GET /v1/health`: "can this server do useful work?" It runs
+  `SELECT 1`, so it is 503 when Postgres is down. The footer, the
+  load-balancer demo and people use it.
+
+Liveness is also the better question for the platform to ask: restarting our
+server doesn't repair a database that is down, and with one instance there is
+no other server to send visitors to.
+
+**Why the keep-alive must not use `/v1/health`.** The free limits are:
+
+| Service | Free limit per month | Always on (about 730 hours) |
+| --- | --- | --- |
+| Render | 750 instance hours | about 730 (744 in a 31-day month): fits, for exactly one service |
+| Neon | 100 CU-hours = 400 hours at 0.25 CU | about 182 CU-hours: doesn't fit |
+
+Neon only sleeps after 5 minutes without queries. Render polls its health
+check every few seconds while the server is awake, so if that check runs a
+query, a server that never sleeps means a database that never sleeps, and Neon
+suspends it part-way through the month. With `/v1/health/live` in both places,
+Render stays awake and Neon still sleeps between visitors. The first
+page that needs data then wakes Neon, a much shorter wait than Render's.
+
+**Limits of a GitHub schedule.** It runs only from `main`. It can start late
+or skip a run, so the site may still sleep now and then. GitHub disables it
+after 60 days without activity in the repository (re-enable it in the Actions
+tab). An outside uptime monitor would be more punctual, but it is one more
+account.
 
 ## Public demo without moderation
 
@@ -503,7 +545,7 @@ is bounded instead:
 - **Anyone can throttle one email's logins for up to 15 minutes** by sending
   5 wrong passwords for it: the accepted cost of a per-email limit that
   throttles instead of locking.
-- **One production instance**, sleeping when idle. Multi-instance behaviour
+- **One production instance**, kept awake only by a best-effort schedule. Multi-instance behaviour
   (shared rate limits, SSE fan-out) is proven by tests, and locally by the
   nginx setup of issue 022, not in production.
 - **UI checked by hand.** Only the front end's logic has automated tests.

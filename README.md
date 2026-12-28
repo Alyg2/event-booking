@@ -129,7 +129,8 @@ docs/                idea, PRD, design doc, build log
 issues/              task list, one file per issue (done ones in issues/done/)
 scripts/             CI helper scripts (deploy polling), lb-demo.mjs
 nginx/               nginx.conf for the load-balanced demo
-.github/workflows/   ci.yml (test, build, deploy), nightly-reset.yml
+.github/workflows/   ci.yml (test, build, deploy), nightly-reset.yml,
+                     keep-alive.yml
 ```
 
 ## Run it locally
@@ -376,6 +377,13 @@ built web app, so the browser talks to a single HTTPS origin.
 > minutes without traffic. The first request after that wakes it up and can
 > take about a minute. Later requests are fast.
 
+**Keep-alive.** To avoid that wait, `.github/workflows/keep-alive.yml` calls
+`/v1/health/live` every 10 minutes. The address comes from the GitHub
+repository variable `APP_URL`; until it is set, the job does nothing and
+succeeds. That endpoint, and not `/v1/health`, because it never touches the
+database: see "Keeping the free tier awake" in
+[docs/design.md](docs/design.md#keeping-the-free-tier-awake).
+
 **How a change reaches production.** Every push runs the `check` job
 (typecheck + tests) and the `image` job (builds the Dockerfile). A push to
 `main` then also runs `deploy` (`.github/workflows/ci.yml`):
@@ -439,6 +447,7 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 | Method and path        | What it does                                                                                          |
 | ---------------------- | ----------------------------------------------------------------------------------------------------- |
 | `GET /v1/health`       | `200 { "db": "ok", "redis": "ok" \| "degraded", "instance": "api-1" }`, or `503 DATABASE_UNAVAILABLE` if Postgres is down. `instance` is the server that answered (`INSTANCE_ID`, else the hostname) |
+| `GET /v1/health/live`  | `200 { "status": "ok", "instance": "api-1" }` whenever the server is running. Never touches Postgres or Redis. For the keep-alive job and Render's health check |
 | `POST /v1/auth/signup` | Body `{ email, password, displayName }`. `201 { user, accessToken }` + refresh cookie + `Location: /v1/me`. `400 VALIDATION_FAILED`, `409 EMAIL_TAKEN` |
 | `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
 | `POST /v1/auth/refresh` | Needs the refresh cookie. `200 { accessToken }` + a rotated cookie. `401 UNAUTHENTICATED` (and the cookie is cleared) if it is missing, unknown, expired or reused |

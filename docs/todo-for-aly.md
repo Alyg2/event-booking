@@ -18,7 +18,7 @@ In this order. The details are in the issue sections below.
    in `docs/prd.md`. Tell me any you want changed.
 3. **Accounts and secrets for the deploy** (issue 004, steps 1 to 6): Neon,
    Upstash, a production `JWT_SECRET`, Render (auto-deploy off, health check
-   `/v1/health`), and the four GitHub secrets. Do these *before* merging, or
+   `/v1/health/live`), and the four GitHub secrets. Do these *before* merging, or
    the `deploy` job on `main` fails.
 4. **Merge `build-all` into `main`** through a PR (004 step 7), check the
    live site (004 step 8), then run the nightly reset once by hand and try
@@ -61,7 +61,9 @@ These steps need your accounts. Do them in this order, **before** merging to
      the Upstash URL, `JWT_SECRET` = the value from step 3,
      `TRUST_PROXY_HOPS` = `1`. Don't set `PORT` (Render sets it) or
      `WEB_DIST_DIR` (the image sets it).
-   - Advanced → **Health Check Path**: `/v1/health`.
+   - Advanced → **Health Check Path**: `/v1/health/live`, not `/v1/health`
+     (see 023 below for why). If the service already runs a version without
+     that address, follow the order in 023 instead.
    - Advanced → **Auto-Deploy**: **Off**. Only CI deploys, so migrations
      always run first.
    - Create it. Render does one first deploy right away; that's fine.
@@ -537,3 +539,38 @@ Decisions to confirm:
 - `GET /v1/health` now includes `instance`, also in production (Render's
   container id there unless you set `INSTANCE_ID`). It reveals only an
   opaque container id; say if you'd rather hide it in production.
+
+## 023 Keep-alive
+
+Do these in this order, **after** `more-features` is merged and the deploy is
+live. The order matters: Render would see a 404 and treat the server as
+broken if you changed the path before the new version is running.
+
+1. Open `https://<your-service>.onrender.com/v1/health/live`. It should show
+   `{"status":"ok", ...}`.
+2. **Render → your service → Settings → Health Check Path**: change
+   `/v1/health` to `/v1/health/live` and save.
+3. **GitHub → the repo → Settings → Secrets and variables → Actions →
+   Variables tab → New repository variable**: name `APP_URL`, value
+   `https://<your-service>.onrender.com`. A *variable*, not a secret: the
+   address is public.
+4. **Actions tab → Keep the site awake → Run workflow** (on `main`). The log
+   should end with "The site is awake."
+
+Why both settings matter: `APP_URL` keeps Render awake. The health check path
+lets the Neon database sleep. Render polls that path every few seconds, and
+`/v1/health` queries Neon, so setting only `APP_URL` would keep Neon awake all
+month (about 182 CU-hours against 100 free) and Neon would suspend the
+database part-way through.
+
+Good to know:
+
+- Render's 750 free hours cover one always-on service. A second free service
+  in the same Render workspace shares those hours, and both would stop when
+  they run out.
+- GitHub Actions minutes are free without limit only for a **public**
+  repository. In a private one each run counts as a whole minute, about 4,400 a month
+  against 2,000 free, so don't set `APP_URL` while the repo is private.
+- If GitHub emails that the schedule was disabled (60 days without activity in
+  the repo), press **Enable workflow** in the Actions tab.
+- To stop it, delete the `APP_URL` variable.
