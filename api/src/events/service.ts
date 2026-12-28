@@ -9,6 +9,7 @@ import {
   canonicalListQuery,
   cursorKeySchema,
   listCacheFilter,
+  searchWords,
   type AttendeeCursorKey,
   type CreateEventInput,
   type ListAttendeesQuery,
@@ -104,8 +105,20 @@ export function toPublicEvent(row: PublicEventRow): PublicEvent {
 // Which list and filter a public-list cursor belongs to: "events" plus the
 // range, e.g. ["events","2030-03-01T00:00:00Z",null]. A cursor only works
 // with the same filter that made it (PRD); otherwise it's INVALID_CURSOR.
-export function publicListScope({ from, to }: Pick<ListEventsQuery, "from" | "to">): string {
-  return JSON.stringify(["events", from ?? null, to ?? null]);
+// A search adds its text at the end: ["events",null,null,"jazz"]. Without one
+// the scope is what it was before search existed, so cursors that browsers
+// were holding during that deploy kept working.
+export function publicListScope({ q, from, to }: Pick<ListEventsQuery, "q" | "from" | "to">): string {
+  const scope = ["events", from ?? null, to ?? null];
+  return JSON.stringify(q === undefined ? scope : [...scope, q]);
+}
+
+// "contains this word", as a pattern for ILIKE. In a pattern % means "any
+// text" and _ "any one character"; a backslash in front makes them ordinary
+// characters again, and so does one in front of a backslash itself. This is
+// about meaning, not safety: the pattern still travels as a $n parameter.
+function containsPattern(word: string): string {
+  return `%${word.replace(/[\\%_]/g, "\\$&")}%`;
 }
 
 // A My events cursor belongs to one user's list: ["me/events", 7]. So a
@@ -314,6 +327,14 @@ export function createEventsService({
       if (query.from !== undefined) conditions.push(`e.starts_at >= ${param(query.from)}::timestamptz`);
       if (query.to !== undefined) conditions.push(`e.starts_at < ${param(query.to)}::timestamptz`);
     }
+    // Text search: every word must be somewhere in the title, description or
+    // location, in any order. ILIKE ignores case. '%word%' can't use a normal
+    // index (it isn't sorted by what's in the middle), so Postgres reads the
+    // rows the date conditions leave and checks each one.
+    for (const word of query.q === undefined ? [] : searchWords(query.q)) {
+      const pattern = param(containsPattern(word));
+      conditions.push(`(e.title ILIKE ${pattern} OR e.description ILIKE ${pattern} OR e.location ILIKE ${pattern})`);
+    }
     // Keyset: "everything after the last row of the previous page". The
     // row-value comparison (a, b) > (x, y) means a > x, or a = x and b > y:
     // exactly the ORDER BY, so the (starts_at, id) index can jump straight
@@ -370,6 +391,10 @@ export function createEventsService({
       // query only on a miss. The page holds public data only, the same for
       // every reader, so one cached copy can serve everyone.
       const query = canonicalListQuery(parsed);
+      // A search skips the cache. Every spelling would be a key of its own, so
+      // it would hardly ever be asked for twice, and anyone could fill Redis
+      // by searching for random words.
+      if (query.q !== undefined) return loadPublicPage(query);
       return listCache.getOrLoad(listCacheFilter(query), query.cursor, () => loadPublicPage(query));
     },
 

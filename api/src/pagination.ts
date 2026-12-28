@@ -32,9 +32,10 @@ export const limitSchema = z
   .refine((limit) => limit <= MAX_PAGE_SIZE, `Must be at most ${MAX_PAGE_SIZE}`)
   .default(DEFAULT_PAGE_SIZE);
 
-// Real cursors are well under this; refusing longer ones early means we
-// never decode or parse a huge string.
-const MAX_CURSOR_LENGTH = 512;
+// Refusing longer ones early means we never decode or parse a huge string.
+// Real cursors fit: the longest holds a 100-character search (its scope),
+// which is up to 300 bytes, more once escaped as JSON and written in base64.
+const MAX_CURSOR_LENGTH = 2048;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 const invalidCursor = () => new AppError(400, "INVALID_CURSOR", "The cursor is invalid or belongs to another list");
