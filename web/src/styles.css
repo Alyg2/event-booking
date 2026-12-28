@@ -199,6 +199,12 @@ a:hover {
     text-align: right;
   }
 
+  /* Easier to hit with a finger. */
+  .nav-user a {
+    display: inline-block;
+    padding: 0.3rem 0;
+  }
+
   .site-header-inner {
     gap: 0.4rem 0.25rem;
   }
@@ -564,6 +570,23 @@ textarea:focus-visible {
 
 .password-hint-good {
   border-color: var(--brand);
+}
+
+/* ---- Your account ---- */
+.account-email {
+  overflow-wrap: anywhere;
+}
+
+.account-forms {
+  display: grid;
+  gap: 1.5rem;
+}
+
+.account-forms ul {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.6rem 0 0;
+  padding-left: 1.25rem;
 }
 
 /* ---- Messages: errors, success, loading, empty ---- */

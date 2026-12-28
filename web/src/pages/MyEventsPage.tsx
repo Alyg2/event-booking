@@ -249,7 +249,12 @@ function AttendeeList({ eventId }: { eventId: number }) {
           <ul>
             {state.attendees.map((attendee) => (
               <li key={attendee.bookingId}>
-                {attendee.displayName} · <a href={`mailto:${attendee.email}`}>{attendee.email}</a> ·{" "}
+                {attendee.displayName} ·{" "}
+                {attendee.email && (
+                  <>
+                    <a href={`mailto:${attendee.email}`}>{attendee.email}</a> ·{" "}
+                  </>
+                )}
                 <span className="muted">
                   booked <time dateTime={attendee.bookedAt}>{formatEventTime(attendee.bookedAt)}</time>
                 </span>

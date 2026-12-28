@@ -49,6 +49,11 @@ describe("matchRoute", () => {
     expect(matchRoute("/my-bookings/")).toEqual({ name: "myBookings" });
   });
 
+  it("knows the account page", () => {
+    expect(matchRoute("/account")).toEqual({ name: "account" });
+    expect(pageTitle({ name: "account" })).toBe("Your account · Event booking");
+  });
+
   it("knows the password reset screens", () => {
     expect(matchRoute("/forgot-password")).toEqual({ name: "forgotPassword" });
     expect(matchRoute("/reset-password")).toEqual({ name: "resetPassword" });

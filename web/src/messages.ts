@@ -21,6 +21,8 @@ const BY_CODE: Record<string, string> = {
 const FIELD_LABELS: Record<string, string> = {
   email: "Email",
   password: "Password",
+  currentPassword: "Current password",
+  newPassword: "New password",
   displayName: "Display name",
   title: "Title",
   description: "Description",

@@ -40,6 +40,7 @@ export type Route =
   | { name: "editEvent"; id: string }
   | { name: "myEvents" }
   | { name: "myBookings" }
+  | { name: "account" }
   | { name: "notFound" };
 
 export function matchRoute(path: string): Route {
@@ -54,6 +55,7 @@ export function matchRoute(path: string): Route {
   if (edit?.id) return { name: "editEvent", id: edit.id };
   if (matchPath("/my-events", path)) return { name: "myEvents" };
   if (matchPath("/my-bookings", path)) return { name: "myBookings" };
+  if (matchPath("/account", path)) return { name: "account" };
   return { name: "notFound" };
 }
 
@@ -67,6 +69,7 @@ const PAGE_NAMES: Record<Route["name"], string | null> = {
   editEvent: "Edit event",
   myEvents: "My events",
   myBookings: "My bookings",
+  account: "Your account",
   notFound: "Page not found",
 };
 

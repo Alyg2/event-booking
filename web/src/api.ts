@@ -18,6 +18,9 @@ export function getAccessToken(): string | null {
   return accessToken;
 }
 
+// Under /v1/auth, but with an access token like the rest of the API.
+const AUTH_PATHS_WITH_ACCESS_TOKEN = ["/v1/auth/resend-verification", "/v1/auth/change-password"];
+
 export type ApiResult<T> =
   | { ok: true; status: number; data: T }
   | { ok: false; status: number; code: string; message: string };
@@ -131,8 +134,8 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   // A 401 on a call we made with a token usually means it expired (they last
   // 15 minutes). Get a new one and try once more. Not for /v1/auth/*: a 401
   // there is the real answer (e.g. wrong password), and refreshing from the
-  // refresh call would loop. Except the one that needs an access token.
-  const usesAccessToken = !path.startsWith("/v1/auth/") || path === "/v1/auth/resend-verification";
+  // refresh call would loop. Except the few that need an access token.
+  const usesAccessToken = !path.startsWith("/v1/auth/") || AUTH_PATHS_WITH_ACCESS_TOKEN.includes(path);
   if (res?.status === 401 && sentToken !== null && usesAccessToken) {
     // If the token changed while this request was out, someone else already
     // refreshed: just retry with the new one.

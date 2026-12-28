@@ -1,6 +1,14 @@
 import { apiRequest, refreshAccessToken, setAccessToken, type ApiResult } from "./api";
 
-export type User = { id: number; email: string; displayName: string; emailVerified: boolean; createdAt: string };
+export type User = {
+  id: number;
+  email: string;
+  displayName: string;
+  emailVerified: boolean;
+  // The published demo account: it can't be changed or deleted.
+  isDemo: boolean;
+  createdAt: string;
+};
 
 type AuthResponse = { user: User; accessToken: string };
 
@@ -64,6 +72,26 @@ export function verifyEmail(token: string, fetchFn?: typeof fetch): Promise<ApiR
 // Ask for a new confirmation link for the logged-in user.
 export function resendVerification(fetchFn?: typeof fetch): Promise<ApiResult<unknown>> {
   return apiRequest("/v1/auth/resend-verification", { method: "POST", fetchFn });
+}
+
+export function changeName(displayName: string, fetchFn?: typeof fetch): Promise<ApiResult<User>> {
+  return apiRequest("/v1/me", { method: "PATCH", body: { displayName }, fetchFn });
+}
+
+// Ends your sessions on other devices; this one goes on.
+export function changePassword(
+  input: { currentPassword: string; newPassword: string },
+  fetchFn?: typeof fetch,
+): Promise<ApiResult<unknown>> {
+  return apiRequest("/v1/auth/change-password", { method: "POST", body: input, fetchFn });
+}
+
+// The server ends the session and clears the cookie; the access token is ours
+// to forget.
+export async function deleteAccount(password: string, fetchFn?: typeof fetch): Promise<ApiResult<unknown>> {
+  const result = await apiRequest("/v1/me/delete", { method: "POST", body: { password }, fetchFn });
+  if (result.ok) setAccessToken(null);
+  return result;
 }
 
 // Forget the access token first, whatever happens next: the user asked to be

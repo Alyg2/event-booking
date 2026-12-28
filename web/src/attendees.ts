@@ -6,7 +6,8 @@ import type { ListPage } from "./events";
 export type Attendee = {
   bookingId: number;
   displayName: string;
-  email: string;
+  // null if they deleted their account.
+  email: string | null;
   bookedAt: string;
 };
 

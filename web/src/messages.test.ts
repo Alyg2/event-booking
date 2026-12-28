@@ -11,6 +11,13 @@ describe("friendlyMessage", () => {
     );
   });
 
+  it("names the password fields of the account page", () => {
+    expect(friendlyMessage("VALIDATION_FAILED", "newPassword: Must be different from the current one")).toBe(
+      "New password must be different from the current one.",
+    );
+    expect(friendlyMessage("VALIDATION_FAILED", "currentPassword: Required")).toBe("Current password is required.");
+  });
+
   it("names the search box", () => {
     expect(friendlyMessage("VALIDATION_FAILED", "q: Must be at most 10 words")).toBe(
       "Search text must be at most 10 words.",

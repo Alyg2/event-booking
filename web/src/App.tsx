@@ -3,6 +3,7 @@ import { onSessionEnded } from "./api";
 import { fetchMe, logOut, restoreSession, type User } from "./auth";
 import { fetchHealth, systemStatus, type Health } from "./health";
 import { Link, useAddress } from "./Link";
+import { AccountPage } from "./pages/AccountPage";
 import { EditEventPage } from "./pages/EditEventPage";
 import { EventPage } from "./pages/EventPage";
 import { ForgotPasswordPage } from "./pages/ForgotPasswordPage";
@@ -26,7 +27,7 @@ export function App() {
   // "Log in" for someone who is actually still logged in.
   const [sessionChecked, setSessionChecked] = useState(false);
   // Something about the session the user must know, on whatever page they are.
-  const [notice, setNotice] = useState<"sessionEnded" | "logOutFailed" | null>(null);
+  const [notice, setNotice] = useState<"sessionEnded" | "logOutFailed" | "accountDeleted" | null>(null);
   const { path, search } = useAddress();
   const route = matchRoute(path);
   // The last page before logging in, to go back to after logging in: whoever
@@ -66,12 +67,16 @@ export function App() {
     };
   }, []);
 
-  // Take over what the server knows about the user, e.g. that the email
-  // address is confirmed now. If they logged out or switched accounts while we
-  // asked, the answer is out of date: ignore it.
+  // Take over a newer copy of the user from the server. If they logged out or
+  // switched accounts while we waited for it, it is out of date: ignore it.
+  function updateUser(newer: User) {
+    setUser((current) => (current?.id === newer.id ? newer : current));
+  }
+
+  // E.g. to find out that the email address is confirmed now.
   async function reloadUser() {
     const me = await fetchMe();
-    if (me.ok) setUser((current) => (current?.id === me.data.id ? me.data : current));
+    if (me.ok) updateUser(me.data);
   }
 
   // The link in the email usually opens in a new tab. When you come back to
@@ -96,6 +101,13 @@ export function App() {
   // logged in here, this comes back empty and the header says so.
   async function handlePasswordReset() {
     if (user) setUser(await restoreSession());
+  }
+
+  // The session went with the account, so there is nothing to log out of.
+  function handleAccountDeleted() {
+    navigate("/");
+    setUser(null);
+    setNotice("accountDeleted");
   }
 
   async function handleLogOut() {
@@ -128,7 +140,12 @@ export function App() {
                 <Link to="/my-events" className="nav-link" current={route.name === "myEvents"}>
                   My events
                 </Link>
-                <span className="nav-user">Logged in as {user.displayName}</span>
+                <span className="nav-user">
+                  Logged in as{" "}
+                  <Link to="/account" current={route.name === "account"}>
+                    {user.displayName}
+                  </Link>
+                </span>
                 <button type="button" onClick={() => void handleLogOut()}>
                   Log out
                 </button>
@@ -159,6 +176,11 @@ export function App() {
             </button>
           </div>
         )}
+        {notice === "accountDeleted" && (
+          <p role="status" className="notice">
+            Your account is deleted.
+          </p>
+        )}
         {/* Not on the page that does the confirming. key: another account starts afresh. */}
         {user && !user.emailVerified && route.name !== "verifyEmail" && (
           <VerifyEmailBanner key={user.id} email={user.email} />
@@ -180,6 +202,17 @@ export function App() {
         {route.name === "editEvent" && <EditEventPage id={route.id} user={user} sessionChecked={sessionChecked} />}
         {route.name === "myEvents" && <MyEventsPage user={user} sessionChecked={sessionChecked} />}
         {route.name === "myBookings" && <MyBookingsPage user={user} sessionChecked={sessionChecked} />}
+        {route.name === "account" && (
+          <AccountPage
+            // key: another account starts with fresh forms. Not just the id: the
+            // banner above has that key, and keys must differ within <main>.
+            key={`account-${user?.id}`}
+            user={user}
+            sessionChecked={sessionChecked}
+            onChanged={updateUser}
+            onDeleted={handleAccountDeleted}
+          />
+        )}
         {route.name === "notFound" && <NotFoundPage />}
       </main>
       <SiteFooter />
