@@ -1,9 +1,11 @@
 import type pg from "pg";
 import { AppError } from "../errors.js";
+import { queueEventEmails } from "../email/outbox.js";
 import type { ListCache } from "../list-cache.js";
 import type { LiveUpdate } from "../live.js";
 import { isCheckViolation } from "../pg-errors.js";
 import { buildPage, decodeCursor, type Page } from "../pagination.js";
+import { withTransaction } from "../transaction.js";
 import {
   attendeeCursorKeySchema,
   canonicalListQuery,
@@ -261,6 +263,11 @@ export type EventsService = {
 // the row lock, exactly like cancel. If total_seats would drop below
 // seats_booked, the events_seats_booked_within_total CHECK fails (23514)
 // and the whole statement changes nothing.
+//
+// "moved" tells the caller whether the time or place really changed (then
+// attendees get an email). RETURNING only sees the new row, but now() is the
+// same value for a whole transaction: details_changed_at equals now() exactly
+// when this statement set it. COALESCE turns NULL (never changed) into false.
 export const EDIT_EVENT_SQL = `UPDATE events
 SET title = COALESCE($3::text, title),
     description = COALESCE($4::text, description),
@@ -276,7 +283,7 @@ SET title = COALESCE($3::text, title),
     version = version + 1,
     updated_at = now()
 WHERE id = $1 AND organizer_id = $2 AND status = 'scheduled' AND starts_at > now()
-RETURNING id`;
+RETURNING COALESCE(details_changed_at = now(), false) AS moved`;
 
 // The live update (issue 018) that describes an event as it is now.
 export function liveUpdateOf(event: PublicEvent): LiveUpdate {
@@ -295,12 +302,18 @@ export function createEventsService({
   db,
   publish,
   listCache,
+  wakeEmailOutbox,
+  emailChangeDelaySeconds,
 }: {
   db: pg.Pool;
   // Announce a committed change (live.ts). Never throws.
   publish: (update: LiveUpdate) => Promise<void>;
   // The public list cache (list-cache.ts). Its invalidate never throws.
   listCache: ListCache;
+  // Tells the outbox worker that emails were committed. Returns at once.
+  wakeEmailOutbox: () => void;
+  // How long a "time or place changed" email waits before it is sent.
+  emailChangeDelaySeconds: number;
 }): EventsService {
   async function getOne(id: number): Promise<PublicEvent | null> {
     const { rows } = await db.query<PublicEventRow>(`${PUBLIC_EVENT_SELECT} WHERE e.id = $1`, [id]);
@@ -423,19 +436,29 @@ export function createEventsService({
         // status, cancelled_at and version change together, so the CHECK
         // "cancelled iff cancelled_at is set" always holds. Bookings are
         // never touched: cancel is a soft delete (a status), not a DELETE.
-        const updated = await db.query<{ id: number }>(
-          `UPDATE events
-           SET status = 'cancelled', cancelled_at = now(), version = version + 1, updated_at = now()
-           WHERE id = $1 AND organizer_id = $2 AND status = 'scheduled' AND starts_at > now()
-           RETURNING id`,
-          [id, userId],
-        );
-        if (updated.rowCount === 1) {
-          // AFTER COMMIT, only on a real change (not on the idempotent
-          // repeat below). The UPDATE above is its own transaction, so by
-          // this line it is committed. Invalidate the public list cache
-          // (issue 019), awaited so the organizer's next list request sees
-          // the change, then publish the live update (issue 018).
+        //
+        // The emails to attendees are queued in the same transaction (a
+        // transactional outbox, email/outbox.ts): the event is cancelled and
+        // everyone will be told, or neither. Only if the UPDATE changed the
+        // row, so a repeated cancel emails nobody again.
+        const cancelled = await withTransaction(db, async (client) => {
+          const { rowCount } = await client.query(
+            `UPDATE events
+             SET status = 'cancelled', cancelled_at = now(), version = version + 1, updated_at = now()
+             WHERE id = $1 AND organizer_id = $2 AND status = 'scheduled' AND starts_at > now()`,
+            [id, userId],
+          );
+          if (rowCount !== 1) return false;
+          await queueEventEmails(client, { eventId: id, kind: "event_cancelled" });
+          return true;
+        });
+        if (cancelled) {
+          // AFTER COMMIT (withTransaction returns after it), only on a real
+          // change (not on the idempotent repeat below).
+          wakeEmailOutbox();
+          // Invalidate the public list cache (issue 019), awaited so the
+          // organizer's next list request sees the change, then publish the
+          // live update (issue 018).
           await listCache.invalidate();
           const event = await getOne(id);
           if (!event) throw new Error(`event ${id} vanished right after cancel`);
@@ -476,17 +499,29 @@ export function createEventsService({
 
     async edit(id, userId, input) {
       for (let attempt = 1; attempt <= 2; attempt += 1) {
-        let rowCount: number | null;
+        // One transaction, as in cancel: the change and the emails about it.
+        // edited is undefined when the UPDATE matched no row.
+        let edited: { moved: boolean } | undefined;
         try {
-          ({ rowCount } = await db.query(EDIT_EVENT_SQL, [
-            id,
-            userId,
-            input.title ?? null,
-            input.description ?? null,
-            input.location ?? null,
-            input.startsAt ?? null,
-            input.totalSeats ?? null,
-          ]));
+          edited = await withTransaction(db, async (client) => {
+            const { rows } = await client.query<{ moved: boolean }>(EDIT_EVENT_SQL, [
+              id,
+              userId,
+              input.title ?? null,
+              input.description ?? null,
+              input.location ?? null,
+              input.startsAt ?? null,
+              input.totalSeats ?? null,
+            ]);
+            if (rows[0]?.moved) {
+              await queueEventEmails(client, {
+                eventId: id,
+                kind: "event_changed",
+                delaySeconds: emailChangeDelaySeconds,
+              });
+            }
+            return rows[0];
+          });
         } catch (err) {
           // The database, not a SELECT-then-check in JavaScript, decides
           // whether there are enough seats: it checks the row as it is at
@@ -496,10 +531,11 @@ export function createEventsService({
           }
           throw err;
         }
-        if (rowCount === 1) {
-          // AFTER COMMIT, as in cancel: the UPDATE is its own transaction,
-          // so by this line it is committed. Invalidate the public list
-          // cache (issue 019), then publish the live update (issue 018).
+        if (edited) {
+          // AFTER COMMIT, as in cancel.
+          if (edited.moved) wakeEmailOutbox();
+          // Invalidate the public list cache (issue 019), then publish the
+          // live update (issue 018).
           await listCache.invalidate();
           const event = await getOne(id);
           if (!event) throw new Error(`event ${id} vanished right after edit`);

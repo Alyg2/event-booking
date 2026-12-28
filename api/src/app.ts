@@ -27,6 +27,12 @@ type AppDeps = {
   live: LiveUpdates;
   // Sends one email (src/email/). Tests pass a fake.
   emailSender: EmailSender;
+  // Tells the outbox worker (email/outbox.ts) that a commit queued emails to
+  // attendees. It returns at once.
+  wakeEmailOutbox: () => void;
+  // How long a "time or place changed" email waits, so that several quick
+  // edits become one email. Default 60 s.
+  emailChangeDelaySeconds?: number;
   // This site's own address (APP_URL), for links in emails. Never build them
   // from the request's Host header: an attacker could ask for a reset link
   // for you with their own host in it.
@@ -61,6 +67,8 @@ export function createApp({
   redis,
   live,
   emailSender,
+  wakeEmailOutbox,
+  emailChangeDelaySeconds = 60,
   appUrl,
   background,
   jwtSecret,
@@ -85,7 +93,13 @@ export function createApp({
   // falls back to Postgres. Only the events service invalidates it: create,
   // edit and cancel change the list; bookings deliberately don't.
   const listCache = createListCache({ redis, logger, now });
-  const events = createEventsService({ db, publish: live.publish, listCache });
+  const events = createEventsService({
+    db,
+    publish: live.publish,
+    listCache,
+    wakeEmailOutbox,
+    emailChangeDelaySeconds,
+  });
   const bookings = createBookingsService({ db, publish: live.publish });
 
   const v1 = express.Router();

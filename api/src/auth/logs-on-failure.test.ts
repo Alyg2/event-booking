@@ -24,6 +24,7 @@ const app = createApp({
   redis,
   live: noLiveUpdates(),
   emailSender: createFakeEmailSender(),
+  wakeEmailOutbox: () => {},
   background,
   appUrl: TEST_APP_URL,
   jwtSecret: TEST_JWT_SECRET,

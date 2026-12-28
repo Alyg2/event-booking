@@ -6,6 +6,7 @@ import { createApp } from "../app.js";
 import { toUser, USER_COLUMNS, type User, type UserRow } from "../auth/service.js";
 import { signAccessToken } from "../auth/tokens.js";
 import { createBackground } from "../background.js";
+import { createEmailOutbox } from "../email/outbox.js";
 import { createLiveUpdates } from "../live.js";
 import { createLogger } from "../logger.js";
 import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./config.js";
@@ -41,10 +42,16 @@ export const TEST_APP_URL = "https://app.test";
 // Emails go to a fake sender: read them in `emails.sent`, or make sending fail
 // with `emails.failWith(new Error("..."))`. They are sent after the response, so
 // `await background.idle()` before looking.
+//
+// Emails to attendees go through the outbox (issue 028). Its worker doesn't
+// run by itself here: call `sendDueEmails()` to send everything that is due.
+// runEmailOutbox: true wakes a real worker after each commit, as index.ts does.
 export function useTestApp(
-  options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number; heartbeatMs?: number } = {},
+  options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number; heartbeatMs?: number; runEmailOutbox?: boolean } = {},
 ) {
-  const db = new pg.Pool({ connectionString: TEST_DATABASE_URL, max: options.poolMax });
+  // idleTimeoutMillis 0: the pool sets no timers of its own, so a test with
+  // fake timers sees only the app's.
+  const db = new pg.Pool({ connectionString: TEST_DATABASE_URL, max: options.poolMax, idleTimeoutMillis: 0 });
   const redis = new Redis(TEST_REDIS_URL);
   const subscriber = new Redis(TEST_REDIS_URL);
   const logs: string[] = [];
@@ -65,12 +72,25 @@ export function useTestApp(
   const emails = createFakeEmailSender();
   const background = createBackground(logger);
 
+  const newOutbox = () => createEmailOutbox({ db, emailSender: emails, appUrl: TEST_APP_URL, logger });
+  const outbox = newOutbox();
+  // A worker of its own for each call, stopped afterwards, so no timer of one
+  // test can go off in another.
+  async function sendDueEmails(): Promise<void> {
+    const worker = newOutbox();
+    await worker.wake();
+    await worker.stop();
+  }
+
   const app = createApp({
     logger,
     db,
     redis: options.appRedis ?? redis,
     live,
     emailSender: emails,
+    wakeEmailOutbox: () => {
+      if (options.runEmailOutbox) void outbox.wake();
+    },
     background,
     appUrl: TEST_APP_URL,
     jwtSecret: TEST_JWT_SECRET,
@@ -94,6 +114,7 @@ export function useTestApp(
   });
 
   afterAll(async () => {
+    await outbox.stop();
     await live.close();
     subscriber.disconnect();
     await db.end();
@@ -143,6 +164,7 @@ export function useTestApp(
     logs,
     emails,
     background,
+    sendDueEmails,
     createUser,
     setNow(date: Date | null) {
       fixedNow = date;

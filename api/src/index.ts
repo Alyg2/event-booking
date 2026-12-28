@@ -5,6 +5,7 @@ import { createApp } from "./app.js";
 import { createBackground } from "./background.js";
 import { ConfigError, loadConfig, type Config } from "./config.js";
 import { createEmailSender } from "./email/create.js";
+import { createEmailOutbox } from "./email/outbox.js";
 import { createLiveUpdates } from "./live.js";
 import { createLogger } from "./logger.js";
 
@@ -58,15 +59,22 @@ const live = createLiveUpdates({ publisher: redis, subscriber, logger });
 
 const background = createBackground(logger);
 
+const emailSender = createEmailSender(config, logger);
+// Only unset while email is off (config.ts requires it otherwise), and then
+// no link leaves the server.
+const appUrl = config.APP_URL ?? `http://localhost:${config.PORT}`;
+const emailOutbox = createEmailOutbox({ db, emailSender, appUrl, logger });
+
 const app = createApp({
   logger,
   db,
   redis,
   live,
-  emailSender: createEmailSender(config, logger),
-  // Only unset while email is off (config.ts requires it otherwise), and then
-  // no link leaves the server.
-  appUrl: config.APP_URL ?? `http://localhost:${config.PORT}`,
+  emailSender,
+  // Not awaited: the request that caused it doesn't wait for the emails.
+  wakeEmailOutbox: () => void emailOutbox.wake(),
+  emailChangeDelaySeconds: config.EMAIL_CHANGE_DELAY_SECONDS,
+  appUrl,
   background,
   jwtSecret: config.JWT_SECRET,
   webDistDir: config.WEB_DIST_DIR,
@@ -84,6 +92,8 @@ const server = app.listen(config.PORT, (err) => {
     process.exit(1);
   }
   logger.info("api listening", { port: config.PORT });
+  // Emails that were still waiting when the last server stopped.
+  void emailOutbox.wake();
 });
 
 // Graceful shutdown: on Ctrl+C (SIGINT) or a redeploy (SIGTERM), stop taking
@@ -100,6 +110,10 @@ async function shutdown(signal: string): Promise<void> {
     process.exit(1);
   }, 10_000).unref();
 
+  // Start no more emails to attendees. What is left stays in the table, and the
+  // next server sends it. (stop() resolves when the email on its way is done.)
+  const outboxStopped = emailOutbox.stop();
+
   // server.close() waits for every open connection to finish, and an SSE
   // stream never finishes by itself. So stop taking new connections, then
   // end the streams (browsers reconnect, to another instance if there is
@@ -110,6 +124,7 @@ async function shutdown(signal: string): Promise<void> {
   // No more requests, so no new background work. Let what is left (emails on
   // their way) finish while the database is still there.
   await background.idle();
+  await outboxStopped;
   await db.end();
   // quit() is refused while Redis is unreachable (no offline queue), so
   // fall back to just closing the socket.

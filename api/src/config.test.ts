@@ -19,6 +19,7 @@ describe("loadConfig", () => {
       JWT_SECRET: "a".repeat(32),
       TRUST_PROXY_HOPS: 1,
       PORT: 4000,
+      EMAIL_CHANGE_DELAY_SECONDS: 60,
     });
   });
 
@@ -81,6 +82,16 @@ describe("loadConfig", () => {
 
       const folder = { EMAIL_FILE_DIR: ".emails", APP_URL: "http://localhost:5173" };
       expect(loadConfig({ ...validEnv, ...folder })).toMatchObject(folder);
+    });
+
+    it("wait 60 s before announcing a changed event, unless told otherwise", () => {
+      const delay = (value?: string) =>
+        loadConfig({ ...validEnv, EMAIL_CHANGE_DELAY_SECONDS: value }).EMAIL_CHANGE_DELAY_SECONDS;
+
+      expect(delay()).toBe(60);
+      expect(delay("0")).toBe(0);
+      expect(() => delay("-1")).toThrow(/EMAIL_CHANGE_DELAY_SECONDS/);
+      expect(() => delay("soon")).toThrow(/EMAIL_CHANGE_DELAY_SECONDS/);
     });
 
     it("refuse a Brevo key without EMAIL_FROM, without printing the key", () => {

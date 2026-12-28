@@ -19,6 +19,9 @@ const configSchema = z.object({
   BREVO_API_KEY: z.string().min(1).optional(),
   EMAIL_FROM: z.email().optional(),
   EMAIL_FILE_DIR: z.string().min(1).optional(),
+  // How long the email about a changed time or place waits, so that several
+  // quick edits become one. The end-to-end tests shorten it.
+  EMAIL_CHANGE_DELAY_SECONDS: z.coerce.number().int().min(0).default(60),
   // This site's public address, for the links in emails. Only the origin is
   // kept, so "https://site.dev/" can't turn into "https://site.dev//reset".
   APP_URL: z
