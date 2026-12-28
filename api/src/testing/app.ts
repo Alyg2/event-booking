@@ -8,6 +8,7 @@ import { signAccessToken } from "../auth/tokens.js";
 import { createLiveUpdates } from "../live.js";
 import { createLogger } from "../logger.js";
 import { TEST_DATABASE_URL, TEST_REDIS_URL } from "./config.js";
+import { createFakeEmailSender } from "./email.js";
 import { resetData } from "./reset.js";
 
 // Only for tests. Long enough to pass the config check (32+ characters).
@@ -15,11 +16,14 @@ export const TEST_JWT_SECRET = "test-only-jwt-secret-not-used-anywhere-else";
 // bcrypt's minimum cost: about 1 ms per hash instead of ~60 ms at cost 10.
 export const TEST_BCRYPT_COST = 4;
 export const TEST_PASSWORD = "correct horse battery";
+// Links in emails start with this.
+export const TEST_APP_URL = "https://app.test";
 
 // The shared setup for integration tests: a real app on the test database and
 // Redis database 1, with a logger that captures lines instead of printing.
 // Call it once at the top of a test file (or of a describe block). It registers
-// beforeEach (empty every table, flush Redis, clear the logs, reset the clock)
+// beforeEach (empty every table, flush Redis, clear the logs and the sent
+// emails, reset the clock)
 // and afterAll (close the connections).
 //
 // Options: trustProxyHops is passed to createApp (default 0). appRedis gives
@@ -32,6 +36,9 @@ export const TEST_PASSWORD = "correct horse battery";
 // Live updates (issue 018) are real: the app publishes through its Redis
 // client and listens on a subscriber connection of its own, so two test
 // apps in one file behave like two API instances sharing one Redis.
+//
+// Emails go to a fake sender: read them in `emails.sent`, or make sending fail
+// with `emails.failWith(new Error("..."))`.
 export function useTestApp(
   options: { trustProxyHops?: number; appRedis?: Redis; poolMax?: number; heartbeatMs?: number } = {},
 ) {
@@ -53,11 +60,15 @@ export function useTestApp(
     heartbeatMs: options.heartbeatMs,
   });
 
+  const emails = createFakeEmailSender();
+
   const app = createApp({
     logger,
     db,
     redis: options.appRedis ?? redis,
     live,
+    emailSender: emails,
+    appUrl: TEST_APP_URL,
     jwtSecret: TEST_JWT_SECRET,
     bcryptCost: TEST_BCRYPT_COST,
     now,
@@ -71,6 +82,7 @@ export function useTestApp(
 
   beforeEach(async () => {
     logs.length = 0;
+    emails.reset();
     fixedNow = null;
     await resetData(db, redis);
   });
@@ -120,6 +132,7 @@ export function useTestApp(
     redis,
     live,
     logs,
+    emails,
     createUser,
     setNow(date: Date | null) {
       fixedNow = date;

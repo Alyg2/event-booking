@@ -7,6 +7,7 @@ import { authRouter } from "./auth/routes.js";
 import { createAuthService } from "./auth/service.js";
 import { bookingsRouter } from "./bookings/routes.js";
 import { createBookingsService } from "./bookings/service.js";
+import type { EmailSender } from "./email/sender.js";
 import { AppError, errorHandler } from "./errors.js";
 import { eventsRouter } from "./events/routes.js";
 import { createEventsService } from "./events/service.js";
@@ -21,6 +22,12 @@ type AppDeps = {
   redis: Redis;
   // Live seat counts over SSE (live.ts): publish after commit, open streams.
   live: LiveUpdates;
+  // Sends one email (src/email/). Tests pass a fake.
+  emailSender: EmailSender;
+  // This site's own address (APP_URL), for links in emails. Never build them
+  // from the request's Host header: an attacker could ask for a reset link
+  // for you with their own host in it.
+  appUrl: string;
   // Signs and verifies access tokens (JWT_SECRET).
   jwtSecret: string;
   // bcrypt cost factor. Default 10 (about 60 ms per hash); tests use 4.

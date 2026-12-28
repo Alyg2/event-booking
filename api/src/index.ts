@@ -3,6 +3,7 @@ import { Redis } from "ioredis";
 import pg from "pg";
 import { createApp } from "./app.js";
 import { ConfigError, loadConfig, type Config } from "./config.js";
+import { createEmailSender } from "./email/create.js";
 import { createLiveUpdates } from "./live.js";
 import { createLogger } from "./logger.js";
 
@@ -59,6 +60,10 @@ const app = createApp({
   db,
   redis,
   live,
+  emailSender: createEmailSender(config, logger),
+  // Only unset while email is off (config.ts requires it otherwise), and then
+  // no link leaves the server.
+  appUrl: config.APP_URL ?? `http://localhost:${config.PORT}`,
   jwtSecret: config.JWT_SECRET,
   webDistDir: config.WEB_DIST_DIR,
   trustProxyHops: config.TRUST_PROXY_HOPS,

@@ -3,7 +3,8 @@ import request from "supertest";
 import { afterAll, describe, expect, it } from "vitest";
 import { createApp } from "../app.js";
 import { createLogger } from "../logger.js";
-import { TEST_BCRYPT_COST, TEST_JWT_SECRET } from "../testing/app.js";
+import { TEST_APP_URL, TEST_BCRYPT_COST, TEST_JWT_SECRET } from "../testing/app.js";
+import { createFakeEmailSender } from "../testing/email.js";
 import { unavailableRedis } from "../testing/redis.js";
 import { noLiveUpdates } from "../testing/live.js";
 
@@ -19,6 +20,8 @@ const app = createApp({
   db,
   redis,
   live: noLiveUpdates(),
+  emailSender: createFakeEmailSender(),
+  appUrl: TEST_APP_URL,
   jwtSecret: TEST_JWT_SECRET,
   bcryptCost: TEST_BCRYPT_COST,
   instanceId: "test",
