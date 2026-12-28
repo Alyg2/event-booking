@@ -146,6 +146,14 @@ describe("per-user rate limits", () => {
 
       expectRateLimited(await createEvent(accessToken, 10), 60 * 60);
     });
+
+    it("counts requests refused because the email isn't confirmed (403)", async () => {
+      setNow(START);
+      const { accessToken } = await createUser({ emailVerified: false });
+      for (let n = 0; n < 10; n += 1) expect((await createEvent(accessToken, n)).status).toBe(403);
+
+      expectRateLimited(await createEvent(accessToken, 10), 60 * 60);
+    });
   });
 
   it("logs no warning while Redis is up", async () => {
