@@ -671,3 +671,24 @@ Decisions to confirm:
   themselves; we can't stop that.)
 - Setting both `BREVO_API_KEY` and `EMAIL_FILE_DIR` stops the server at
   startup, because only one can be meant.
+
+## 025 Forgot password
+
+Nothing to set up beyond 024. On the live site, **until Brevo is set up, the
+page says a link is on its way but nothing is sent**.
+
+1. **Try it** (`npm run migrate -w api` first, for the new table): log in page →
+   **Forgot password?**, then open the newest file in `api/.emails/`. On the
+   live site, after 024, use an account with a real inbox.
+
+Decisions to confirm:
+
+- After a reset, that email's failed-login count is cleared. Otherwise someone
+  who typed five wrong passwords would be refused the new one for up to 15
+  minutes.
+- Logging in and refreshing now briefly lock the user's row, so that a reset
+  can't miss a session that starts at the same moment. This touches your login
+  and refresh code (`api/src/auth/service.ts`): read those comments first.
+- The email doesn't greet people by display name: whoever signed up chose that
+  name, and could use someone else's address to send them their own text.
+- An access token handed out before the reset works for up to 15 more minutes.

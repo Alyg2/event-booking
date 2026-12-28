@@ -26,11 +26,11 @@ AFK (HITL by the PRD's rule for auth; built by an agent at Aly's explicit reques
 
 ## Acceptance criteria
 
-- [ ] Migration, backward compatible with running code
-- [ ] API tests: happy path, unknown email identical response, expired, used, superseded, two at once, common password refused without burning the token, sessions revoked, rate limits, no token in the logs, only the hash stored
-- [ ] Screens with friendly text, including a link with a missing/expired token that offers a new one
-- [ ] Playwright: the whole journey, reading the email from the folder sender; and an already-used link
-- [ ] README, PRD and design doc updated
+- [x] Migration, backward compatible with running code
+- [x] API tests: happy path, unknown email identical response, expired, used, superseded, two at once, common password refused without burning the token, sessions revoked, rate limits, no token in the logs, only the hash stored
+- [x] Screens with friendly text, including a link with a missing/expired token that offers a new one
+- [x] Playwright: the whole journey, reading the email from the folder sender; and an already-used link
+- [x] README, PRD and design doc updated
 
 ## Blocked by
 
@@ -39,3 +39,18 @@ AFK (HITL by the PRD's rule for auth; built by an agent at Aly's explicit reques
 ## User stories addressed
 
 New: "As a user who forgot my password, I want a reset link by email, so that I can get back in."
+
+## Notes
+
+- `email_tokens` has one row per user and purpose (primary key). A new token
+  overwrites the old one, so "older tokens are useless" can't be broken by two
+  requests at once. For 026: `createEmailToken(db, { userId, purpose,
+  ttlSeconds })` and `redeemEmailToken(db, token, purpose)` in
+  `api/src/auth/email-tokens.ts` already work for `email_verification`.
+- `background.run(name, work)` (`api/src/background.ts`) runs work after the
+  response; tests call `await background.idle()`. Shutdown waits for it.
+- Found while building: a login or refresh overlapping the reset could leave a
+  session alive. Fixed with a lock on the user's row; tests in
+  `password-reset-races.test.ts`.
+- Added beyond the decisions: a reset clears the email's failed-login count.
+- `App.tsx` has `NEVER_RETURN_TO`: add 026's `/verify-email` there.

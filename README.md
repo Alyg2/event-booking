@@ -116,15 +116,16 @@ instead of libraries, so every part can be explained.
 ```
 api/                 Express API (npm workspace)
   migrations/        numbered .sql files (the schema)
-  src/auth/          sign-up, login, refresh-token rotation, auth middleware
+  src/auth/          sign-up, login, refresh-token rotation, password reset,
+                     auth middleware
   src/events/        events service, routes and schemas
   src/bookings/      booking gate, idempotency keys, cancel, My bookings
   src/email/         sending email: Brevo, files (development) or off
-  src/*.ts           migrate, rate-limit, list-cache, live (SSE), pagination,
+  src/*.ts           migrate, background work, rate-limit, list-cache, live (SSE), pagination,
                      config, logger, errors, health, seed
   src/testing/       test helpers (test app, throwaway databases, SSE client)
 web/                 React app (npm workspace)
-  src/pages/         the five screens (+ not found)
+  src/pages/         the screens, one file each
   src/*.ts           API client, router, live updates and other logic
 docs/                idea, PRD, design doc, build log
 issues/              task list, one file per issue (done ones in issues/done/)
@@ -208,7 +209,7 @@ npm run test:e2e    # the main flows in a real browser (Playwright)
 
 The end-to-end tests (`e2e/`) need a browser once: `npx playwright install
 chromium`. They build the web app, start the real API on port 3200 and click
-through sign up, log in, log out, booking, cancelling, a full event and
+through sign up, log in, log out, a forgotten password, booking, cancelling, a full event and
 editing, each at desktop and phone size. They use their own database
 (`event_booking_e2e_test`, rebuilt on every run) and Redis database 2, and
 emails are written to `e2e/.emails/`, never sent.
@@ -450,7 +451,7 @@ Everything is under `/v1`, JSON in and out. Protected routes need
 A body, query or path parameter that fails its schema is
 `400 VALIDATION_FAILED`; a body that isn't valid JSON is `400 INVALID_JSON`;
 an unexpected failure is `500 INTERNAL_ERROR` (details only in the server
-log). The rate-limited endpoints (sign-up, login, refresh, booking,
+log). The rate-limited endpoints (sign-up, login, refresh, both password reset ones, booking,
 creating an event) can also answer `429 RATE_LIMITED` with `Retry-After`
 (see [Rate limits](#rate-limits)). Every list endpoint uses cursor
 pagination (see [Lists and pagination](#lists-and-pagination)).
@@ -463,6 +464,8 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 | `POST /v1/auth/login`  | Body `{ email, password }`. `200 { user, accessToken }` + refresh cookie. `400 VALIDATION_FAILED`, `401 INVALID_CREDENTIALS` (same error for unknown email and wrong password) |
 | `POST /v1/auth/refresh` | Needs the refresh cookie. `200 { accessToken }` + a rotated cookie. `401 UNAUTHENTICATED` (and the cookie is cleared) if it is missing, unknown, expired or reused |
 | `POST /v1/auth/logout` | Revokes the refresh cookie's token and clears the cookie. Always `204` |
+| `POST /v1/auth/forgot-password` | Body `{ email }`. Always `202` with the same body, whether or not the email has an account; if it has, a reset link is emailed after the response. `400 VALIDATION_FAILED` (not an email address) |
+| `POST /v1/auth/reset-password` | Body `{ token, password }`, the token from the link. `204`: the password is changed and every session of the user ends (it doesn't log you in). `400 VALIDATION_FAILED` (password rules; the link still works), `400 INVALID_RESET_TOKEN` (unknown, expired, used or replaced alike) |
 | `GET /v1/me`           | Needs `Authorization: Bearer <accessToken>`. `200` user. `401 UNAUTHENTICATED` if the token is missing, invalid or expired |
 | `POST /v1/events`      | Needs a token. Body `{ title, description?, location, startsAt, totalSeats }`. `201` event + `Location: /v1/events/:id`. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED` |
 | `GET /v1/events`       | Public. Query `limit` (1 to 50, default 20), `cursor`, `from`, `to`. `200 { data, nextCursor }`, events ordered by start time. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR` |
@@ -627,6 +630,22 @@ curl -s 'localhost:3000/v1/events?limit=2&cursor=eyJzY29wZSI6...'
   Edge), so local development works without HTTPS. Safari may not; use
   another browser locally.
 
+### Forgotten password
+
+- **Forgot password?** on the login form asks for an email address, and the
+  link in the email opens `/reset-password#<token>`. The token works once, for
+  30 minutes, and only the newest one counts. The database stores only its
+  SHA-256 hash (table `email_tokens`).
+- The API answers before it looks the address up, so neither the answer nor
+  its timing says whether there is an account. The email is sent in the
+  background (`api/src/background.ts`); a failure is logged without the
+  address, and the user can ask again.
+- A reset revokes all refresh tokens of the user. Access tokens already
+  handed out keep working until they expire (at most 15 minutes).
+- Locally, with `EMAIL_FILE_DIR=.emails`, open the newest file in
+  `api/.emails/` and follow its link. The demo account can't be reset on the
+  live site: we never send mail to `example.com`.
+
 ### Live seat count (Server-Sent Events)
 
 `GET /v1/events/:id/stream` keeps the connection open and sends one message
@@ -694,6 +713,9 @@ instance shares the same counters.
 | `POST /v1/auth/login`          | email, failed attempts only    | 5 / 15 minutes |
 | `POST /v1/auth/signup`         | client IP, every attempt       | 5 / hour       |
 | `POST /v1/auth/refresh`        | client IP, every attempt       | 30 / minute    |
+| `POST /v1/auth/forgot-password` | client IP, every attempt      | 10 / hour      |
+| `POST /v1/auth/forgot-password` | email, with or without account | 3 / hour      |
+| `POST /v1/auth/reset-password` | client IP, every attempt       | 20 / hour      |
 | `POST /v1/events/:id/bookings` | user (from the access token)   | 10 / minute    |
 | `POST /v1/events`              | user (from the access token)   | 10 / hour      |
 
@@ -707,7 +729,7 @@ instance shares the same counters.
 - The web app turns `RATE_LIMITED` into "Too many requests, try again in N
   seconds." using `Retry-After` (on the Book button, the create-event form
   and the login forms).
-- A successful login clears that email's failure count. Accounts are
+- A successful login or password reset clears that email's failure count. Accounts are
   throttled, never locked: the count starts again at zero in the next window.
 - The client IP is `req.ip`, taken from `X-Forwarded-For` only as far as
   `TRUST_PROXY_HOPS` proxies (Render: `1`; locally: `0`, header ignored).

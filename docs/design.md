@@ -82,6 +82,7 @@ injected so tests can check expiry without sleeping and hash quickly.
   - Trade-off vs stateless JWT refresh tokens: one database lookup per
     refresh (every 15 minutes per user), in exchange for logout and theft
     detection that actually work.
+- **Forgotten password** has its own section below.
 - **Authorization** is authentication plus ownership (no roles in v1),
   checked on the server for every protected route. Missing or invalid token
   = `401 UNAUTHENTICATED`; someone else's event = `403 FORBIDDEN` (events are
@@ -257,6 +258,9 @@ API instances share the same counters.
 | `POST /v1/auth/login` | email, failed attempts only | 5 / 15 minutes |
 | `POST /v1/auth/signup` | client IP | 5 / hour |
 | `POST /v1/auth/refresh` | client IP | 30 / minute |
+| `POST /v1/auth/forgot-password` | client IP | 10 / hour |
+| `POST /v1/auth/forgot-password` | email, known or not | 3 / hour |
+| `POST /v1/auth/reset-password` | client IP | 20 / hour |
 | `POST /v1/events/:id/bookings` | user | 10 / minute |
 | `POST /v1/events` | user | 10 / hour |
 
@@ -406,7 +410,7 @@ and `openStream(eventId, res)`, in `api/src/live.ts`; the browser side is
 
 ## 10. Web logic
 
-React, five screens, plain CSS, no router library. Logic lives in plain
+React, a handful of screens, plain CSS, no router library. Logic lives in plain
 `.ts` modules, unit-tested; the screens are checked by hand (component tests
 would need a library outside the approved list).
 
@@ -536,6 +540,52 @@ subdomain (`mail.ourdomain.com`), so a bad sending day can't hurt the main
 domain, listen to the provider's bounce and complaint webhooks and stop
 writing to those addresses, and pay for more than 300 emails a day.
 
+## Forgotten password
+
+`api/src/auth/password-reset.ts` (the two steps), `email-tokens.ts` (the
+tokens) and `background.ts` (work after the response).
+
+- **The token** is like a refresh token: 256 random bits, only its SHA-256 in
+  the database. A leaked database can't be turned into working links. A plain
+  hash is enough, because random bits can't be guessed the way a password can.
+- **One row per user and purpose** (the primary key). Asking again overwrites
+  the row, so an older email stops working. A rule the table can't break,
+  even with two requests at once, and no old rows to clean up. The
+  alternative, one row per token plus "mark the older ones as used", needs a
+  lock to be safe.
+- **Single use is one statement**: `UPDATE ... SET used_at = now() WHERE
+  token_hash = $1 AND used_at IS NULL AND expires_at > now() RETURNING
+  user_id`, in the same transaction as the new password. Two requests with
+  one link: the second waits for the row, sees it used, and gets a 400. If the
+  password change fails, the token is unused again.
+- **Nobody learns which emails have an account.** Same status and body, and
+  the same timing, because the response is sent *before* the lookup. (Doing the
+  lookup and the call to Brevo first would make known addresses visibly
+  slower.) Rate limits count unknown emails too.
+- **The price of answering first**: if sending fails, the user isn't told. It
+  is logged, and they can ask again. The work lives in memory: a normal
+  shutdown waits for it, a crash loses it. Fine for something the user can
+  repeat; a message that must arrive would go in an outbox table.
+- **The token is after the `#`**, the one part of a URL that browsers don't
+  send to servers, so it stays out of access logs and `Referer` headers. The
+  page then removes it from the address bar.
+- **A reset ends every session**, since the reason may be a stolen password.
+  Three details make that true:
+  - A refresh token rotated less than 10 s ago normally still buys an access
+    token (grace window). Those are revoked as well.
+  - A refresh or a login already in progress could insert a new token that the
+    reset doesn't see. All three lock the user's row first (refresh and login
+    `FOR SHARE`, the reset by updating it), so they take turns; login also
+    checks that the password hash is still the one it compared.
+  - Access tokens can't be revoked: they live up to 15 more minutes. That is
+    the known cost of stateless tokens; checking the database on every request
+    would remove it, and the reason for using JWTs with it.
+- **After a reset the failed-login count is cleared.** People who forgot their
+  password have often just typed five wrong ones, and the new one would be
+  refused for up to 15 minutes.
+- **It doesn't log you in**: typing the new password once shows it was typed
+  right, and the endpoint stays simple.
+
 ## Public demo without moderation
 
 v1 has no admin role, so nobody can remove an event. Spam on the public demo
@@ -578,8 +628,7 @@ is bounded instead:
 ## Known limitations
 
 - **Sign-up reveals registered emails.** `409 EMAIL_TAKEN` confirms an account
-  exists. Accepted for v1 because the alternative needs email verification
-  (out of scope); rate limiting slows bulk probing. Login does not leak this:
+  exists. Accepted for v1 because the alternative needs email verification; rate limiting slows bulk probing. Login does not leak this:
   it returns one generic error and equalizes timing with a dummy bcrypt check.
 - **Concurrent edits: last write wins.** Two organizers' tabs editing at once
   silently overwrite each other's fields.
@@ -591,6 +640,11 @@ is bounded instead:
 - **Anyone can throttle one email's logins for up to 15 minutes** by sending
   5 wrong passwords for it: the accepted cost of a per-email limit that
   throttles instead of locking.
+- **Anyone can use up one email's 3 reset links an hour**, and each new link
+  replaces the one before. The owner still gets the emails, and the newest
+  link works.
+- **A reset email that can't be sent is only logged**; the page can't say so
+  without revealing that the account exists.
 - **One production instance**, kept awake only by a best-effort schedule. Multi-instance behaviour
   (shared rate limits, SSE fan-out) is proven by tests, and locally by the
   nginx setup of issue 022, not in production.

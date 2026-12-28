@@ -112,6 +112,7 @@ minimal React front end of five screens.
 52. As a reviewer (recruiter or interviewer), I want a README with screenshots, an architecture diagram and a demo login, so that I can understand and try the app in minutes.
 53. As a reviewer, I want a design doc explaining the trade-offs and what would change at 100x users, so that I can judge the engineering reasoning.
 54. **(added after the build: issue 023)** As a visitor, I want the site to open quickly even if nobody has used it for a while.
+55. **(added after the build: issue 025)** As a user who forgot my password, I want a reset link by email, so that I can get back in.
 
 ## Implementation Decisions
 
@@ -125,7 +126,7 @@ minimal React front end of five screens.
 ### Deep modules (each with a small interface, tested in isolation)
 
 1. **Migration runner.** Interface: "migrate this database from this folder". Runs numbered `.sql` files in order, each in its own transaction, records them in `schema_migrations`, and holds `pg_advisory_lock` on one dedicated connection for the whole run. Forward-only. Used by CI, by tests to build the test schema, and by deploy.
-2. **Auth service.** Interface: sign up, log in, refresh, log out, verify access token; takes a clock for expiry logic. Owns bcrypt hashing (with a dummy-hash comparison when the user doesn't exist), JWT access tokens (`jose`, HS256 pinned, 15 minutes, claims: user id), and opaque refresh tokens (random 256-bit, stored as SHA-256 hash, 7 days, rotated on every use, grouped in families).
+2. **Auth service.** Interface: sign up, log in, refresh, log out, verify access token; takes a clock for expiry logic. Owns bcrypt hashing (with a dummy-hash comparison when the user doesn't exist), JWT access tokens (`jose`, HS256 pinned, 15 minutes, claims: user id), and opaque refresh tokens (random 256-bit, stored as SHA-256 hash, 7 days, rotated on every use, grouped in families). **(added after the build: issue 025, password reset, with single-use email tokens.)**
 3. **Booking service.** Interface: book (user, event, idempotency key, request body) and cancel booking (user, booking). Owns the transaction: idempotency-key insert first, then the conditional seat `UPDATE`, then the booking insert; maps database errors to domain errors. **(changed during build: there is no request-body parameter, because the booking POST takes no body; cancel locks the event row first, then updates the booking, the same lock order as booking, to avoid a deadlock between cancel and rebook.)**
 4. **Events service.** Interface: create, edit, cancel, get one, list (public, mine), list attendees. All public reads go through one place so visibility rules can't be forgotten. Every change to an event row increments `version` in the same `UPDATE`.
 5. **Cursor pagination.** Interface: encode cursor, decode cursor (validated; malformed = `INVALID_CURSOR`), build a page of `{ data, nextCursor }` by fetching `limit + 1`.
@@ -147,7 +148,8 @@ minimal React front end of five screens.
   - Partial unique index on `(event_id, user_id) WHERE status = 'active'` (one active booking per person per event; rebooking allowed).
   - Indexes for My bookings (by user) and the attendee list (`(event_id, created_at, id)`). **(changed during build: My bookings uses a plain `(user_id)` index; its sort column is on `events`, so Postgres sorts one user's rows. At scale, copy `starts_at` onto bookings; see design doc.)**
 - `idempotency_keys`: user_id, key, request_hash, response_status, response_body, created_at; primary key `(user_id, key)`.
-- `refresh_tokens`: id, user_id, family_id, token_hash (unique), expires_at, revoked_at, revoked_reason (`rotated` | `logout` | `reuse_detected`), created_at.
+- `refresh_tokens`: id, user_id, family_id, token_hash (unique), expires_at, revoked_at, revoked_reason (`rotated` | `logout` | `reuse_detected`; **added after the build: `password_reset`**), created_at.
+- `email_tokens` **(added after the build: issue 025)**: user_id, purpose (`password_reset` | `email_verification`), token_hash (unique), expires_at, used_at, created_at; primary key `(user_id, purpose)`, so a new token replaces the old one.
 - `seats_booked` is a deliberate denormalized counter: it is changed only inside the booking and cancel-booking transactions, and tests assert it always equals the number of active bookings.
 
 ### Booking correctness
@@ -172,6 +174,7 @@ minimal React front end of five screens.
 - **(changed during build:)** Passwords are 8 characters to 72 bytes (bcrypt's limit), rejected rather than truncated; login also rejects a password over 72 bytes with 400. Sign-up also refuses the most common passwords (a small built-in list, case ignored, no composition rules, following NIST SP 800-63B); login doesn't check the list, so existing accounts keep working. Login only checks the email is non-empty, so a malformed email gets the same `INVALID_CREDENTIALS`. Refresh tokens live 7 days, **sliding**: each rotation gets a fresh 7-day expiry.
 - Authorization is authentication plus ownership. Missing or invalid token = 401. Not allowed = 403, except return 404 when a 403 would reveal that something exists (someone else's booking). **(changed during build: the codes are `UNAUTHENTICATED` for every 401 from a missing, invalid or expired access or refresh token, and `FORBIDDEN` for 403.)**
 - Login: one generic 401 `INVALID_CREDENTIALS`; bcrypt compare against a dummy hash for unknown emails. Sign-up: 409 `EMAIL_TAKEN` (accepted limitation).
+- **(added after the build: issue 025)** Forgotten password: a link by email with a single-use token (256 random bits, stored as SHA-256, 30 minutes, after the `#` of the link). Same answer and timing whether or not the email exists. The new password follows the sign-up rules. A reset revokes every refresh token of the user, including ones in the 10-second grace window, clears the email's failed-login count, and doesn't log in. The demo account can't be reset (no mail to reserved domains).
 
 ### API contract (all under `/v1`)
 
@@ -181,6 +184,8 @@ minimal React front end of five screens.
 | `POST /auth/login` | – | 200 `{ user, accessToken }` + cookie | 400, 401 `INVALID_CREDENTIALS`, 429 |
 | `POST /auth/refresh` | cookie | 200 `{ accessToken }` (+ rotated cookie) | 401 `UNAUTHENTICATED`, 429 |
 | `POST /auth/logout` | cookie | 204 | – |
+| `POST /auth/forgot-password` (added after the build: issue 025) | – | 202, always the same body | 400, 429 |
+| `POST /auth/reset-password` (added after the build: issue 025) | reset token | 204 | 400 `INVALID_RESET_TOKEN`, 429 |
 | `GET /me` | yes | 200 user | 401 `UNAUTHENTICATED` |
 | `GET /events` | – | 200 `{ data, nextCursor }` | 400 `INVALID_CURSOR`, 400 validation |
 | `POST /events` | yes | 201 + `Location` | 400, 401, 429 |
@@ -209,7 +214,7 @@ minimal React front end of five screens.
 
 ### Rate limits (fixed window, Redis)
 
-- Login per IP 20/min; login per email (failures only) 5/15 min; sign-up per IP 5/hour; refresh per IP 30/min; booking per user 10/min; event creation per user 10/hour.
+- Login per IP 20/min; login per email (failures only) 5/15 min; sign-up per IP 5/hour; refresh per IP 30/min; booking per user 10/min; event creation per user 10/hour. **(added after the build: issue 025)** Forgot password per IP 10/hour and per email 3/hour (unknown emails count too); reset password per IP 20/hour.
 - Client IP via Express `trust proxy` set to `TRUST_PROXY_HOPS`, never `true`.
 - **(changed during build:)** Windows are aligned to the clock. Per-user limits run after the token check: unauthenticated requests are 401 and not counted, and every authenticated request counts whatever its outcome, idempotent replays included. The per-email login attempt is counted before bcrypt runs, and a successful login resets that email's failure count.
 
@@ -217,6 +222,7 @@ minimal React front end of five screens.
 
 - Five screens, each with its own URL: event list (`/`), event page (`/events/:id`), log in / sign up (`/login`), My bookings (`/my-bookings`), My events (`/my-events`, with create form, cancel button and attendee list).
 - The date-range filter is API-only in v1. **(changed after the build: editing has a screen, `/events/:id/edit`, with the create form pre-filled. It sends only the fields that changed.)**
+- **(added after the build: issue 025)** `/forgot-password` and `/reset-password`, reached from the login form and from the email.
 - Demo banner on every page.
 
 ### Deployment and operations
@@ -259,7 +265,7 @@ minimal React front end of five screens.
 - Admin role and moderation (designed; listed as a next step in the design doc).
 - Date-range filter UI (API only).
 - Optimistic locking for concurrent edits (last write wins).
-- Email verification and password reset.
+- Email verification. **(Password reset was here too; added after the build: issue 025.)**
 - Restoring a cancelled event.
 - Monitoring and alerting beyond logs.
 - Custom domain.
