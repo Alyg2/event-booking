@@ -574,3 +574,100 @@ Good to know:
 - If GitHub emails that the schedule was disabled (60 days without activity in
   the repo), press **Enable workflow** in the Actions tab.
 - To stop it, delete the `APP_URL` variable.
+
+## 024 Sending email
+
+The code is ready and sends nothing until you do this. It takes about ten
+minutes, costs nothing and needs no domain. Do it after `more-features` is
+merged and live. I couldn't read all of Brevo's help pages, so a menu name may
+differ a little: look for the words in bold.
+
+**In Brevo**
+
+1. **Sign up** at https://www.brevo.com, on the **Free** plan (300 emails a
+   day). Confirm your address with the email they send. They may ask for a
+   name, a postal address or a phone number, and may review a new account
+   before it can send.
+2. **Add the sender.** Open the account menu (top right) → **Settings** →
+   **Senders** (it may be called "Senders, domains & dedicated IPs") → **Add a
+   sender**. Name: `Event booking`. Email: `<an address you can read>`. People
+   who get our emails may see it, so use one you don't mind showing.
+3. **Verify it**: Brevo emails a code to that address; type it in. The sender
+   should then show as **verified**. If you signed up with the same address, it
+   may already be there and verified. Ignore any suggestion to "authenticate a
+   domain": that needs a domain you own.
+4. **Create the API key.** Account menu → **Settings** → **SMTP & API** →
+   **API keys** → **Generate a new API key**, name it `event-booking`. Copy it
+   now, because it's shown only once. Take the *API key*, not the *SMTP key*:
+   they are different and the SMTP one won't work here.
+5. **Turn off the blocking of unknown IP addresses.** Account menu →
+   **Settings** → **Security** → **Authorized IPs** → deactivate the blocking
+   for API keys. Why: Brevo can refuse calls from addresses it hasn't seen,
+   and a free Render server has no fixed outgoing address, so email would work
+   one day and fail the next. The cost: anyone who steals the key can use it
+   from anywhere, so keep it only in Render.
+
+**In Render** (not GitHub: only the running server sends email)
+
+6. Your service → **Environment** → add these three together, then save and let
+   Render deploy. Together, because the server refuses to start with a key but
+   no `EMAIL_FROM` or `APP_URL` (the old version keeps running if that
+   happens).
+   - `BREVO_API_KEY` = the key from step 4
+   - `EMAIL_FROM` = the address you verified in step 2, exactly
+   - `APP_URL` = `https://<your-service>.onrender.com`
+
+   Don't set `EMAIL_FILE_DIR` there. This `APP_URL` has the same value as the
+   GitHub variable from 023, but GitHub and Render don't share settings, so it
+   has to be in both.
+
+**Check it works**
+
+7. Render → **Logs**: at startup it should say `email is on: Brevo`. If it says
+   `email is off`, the key isn't set.
+8. On the live site use **Forgot password?** (issue 025) with an account whose
+   address is a real inbox of yours. The demo account never gets email: its
+   address is at `example.com`, which nobody owns, so we skip it.
+9. Nothing arrived? Look in **spam** first. Then look for `Email not sent` in
+   Render's logs:
+   - `Brevo answered 401`: wrong key, or the IP blocking of step 5 is still on.
+   - `Brevo answered 400`: probably `EMAIL_FROM` isn't the verified sender.
+   - `Brevo answered 403`: probably the account isn't allowed to send yet;
+     look for a message in Brevo.
+   - `could not reach Brevo`: a network problem or a timeout; try again.
+
+   No such line? Then Brevo accepted it: open **Transactional** → **Logs** in
+   Brevo to see what happened next.
+
+**What to expect**
+
+- Mail may land in **spam**, and if your sender is a gmail.com, hotmail.com or
+  similar address, Brevo may replace the From address with one of its own.
+  Mailbox providers want proof that the sender owns the domain, and you can't
+  prove that for gmail.com. Only owning a domain fixes it.
+- Check that a link in a received email starts with your own site's address.
+  If it goes through another address first, Brevo's **click tracking** is
+  rewriting it. Look for a tracking setting for transactional emails and turn
+  it off: reset links are private.
+- If the key ever leaks (e.g. pasted in a chat), delete it in Brevo and create
+  a new one.
+
+**On your computer**
+
+10. Add these two lines to your own `.env`. Emails then become text files in
+    `api/.emails/` instead of being sent. Without them the app still runs, with
+    email off.
+
+    ```
+    APP_URL=http://localhost:5173
+    EMAIL_FILE_DIR=.emails
+    ```
+
+Decisions to confirm:
+
+- Only links to our own site are clickable in the HTML part. A web address
+  typed into an event title stays plain text, so a stranger can't get us to
+  send their link as ours. (Some mail apps make any address clickable by
+  themselves; we can't stop that.)
+- Setting both `BREVO_API_KEY` and `EMAIL_FILE_DIR` stops the server at
+  startup, because only one can be meant.

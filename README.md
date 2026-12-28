@@ -119,6 +119,7 @@ api/                 Express API (npm workspace)
   src/auth/          sign-up, login, refresh-token rotation, auth middleware
   src/events/        events service, routes and schemas
   src/bookings/      booking gate, idempotency keys, cancel, My bookings
+  src/email/         sending email: Brevo, files (development) or off
   src/*.ts           migrate, rate-limit, list-cache, live (SSE), pagination,
                      config, logger, errors, health, seed
   src/testing/       test helpers (test app, throwaway databases, SSE client)
@@ -157,7 +158,7 @@ You need **Node.js 22+** and **Docker** (Docker Desktop on Windows/macOS).
    ```
 
    Paste the generated value after `JWT_SECRET=` in `.env`. The other values
-   already match `docker-compose.yml`. `.env` is git-ignored: never commit it,
+   already work for local development. `.env` is git-ignored: never commit it,
    and use a different secret in production.
 
 4. Create the tables (run again whenever new migration files arrive):
@@ -186,6 +187,11 @@ In development the page is served by Vite on port 5173, and Vite forwards
 every `/v1/*` request to the API on port 3000, so the browser talks to one
 origin, as in production.
 
+**Emails** aren't sent in development. With `EMAIL_FILE_DIR=.emails` (in
+`.env.example`) each one becomes a text file in `api/.emails/`: open the
+newest to follow its link. Without any email setting the app still runs and
+warns once at startup that email is off.
+
 If the API refuses to start, it prints which environment variables are missing
 or invalid (never their values).
 
@@ -204,7 +210,8 @@ The end-to-end tests (`e2e/`) need a browser once: `npx playwright install
 chromium`. They build the web app, start the real API on port 3200 and click
 through sign up, log in, log out, booking, cancelling, a full event and
 editing, each at desktop and phone size. They use their own database
-(`event_booking_e2e_test`, rebuilt on every run) and Redis database 2.
+(`event_booking_e2e_test`, rebuilt on every run) and Redis database 2, and
+emails are written to `e2e/.emails/`, never sent.
 
 Tests never touch your development data. They use a separate Postgres
 database, `event_booking_test`, and Redis database 1. Each test run drops and
@@ -403,7 +410,10 @@ accounts and secrets: [docs/todo-for-aly.md](docs/todo-for-aly.md).
 Production environment variables (set in Render, never in git):
 `DATABASE_URL` (Neon, direct connection, `sslmode=require`), `REDIS_URL`
 (Upstash, `rediss://`), `JWT_SECRET`, `TRUST_PROXY_HOPS=1` (Render's proxy is
-the one hop in front of the app). Render sets `PORT` itself. The image sets
+the one hop in front of the app). For email: `BREVO_API_KEY`, `EMAIL_FROM`
+(the sender verified in Brevo) and `APP_URL` (the site's own address, used in
+links); without them the app runs with email off. See "Sending email" in
+[docs/design.md](docs/design.md#sending-email). Render sets `PORT` itself. The image sets
 `WEB_DIST_DIR`.
 
 ### Run the production image locally
@@ -416,6 +426,7 @@ docker run --rm -e DATABASE_URL=postgres://event_booking:event_booking@host.dock
 docker run --rm -p 3001:3000 --env-file .env \
   -e DATABASE_URL=postgres://event_booking:event_booking@host.docker.internal:5432/event_booking \
   -e REDIS_URL=redis://host.docker.internal:6379/0 \
+  -e APP_URL=http://localhost:3001 -e EMAIL_FILE_DIR=/tmp/emails \
   event-booking:local
 ```
 

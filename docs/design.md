@@ -490,6 +490,52 @@ after 60 days without activity in the repository (re-enable it in the Actions
 tab). An outside uptime monitor would be more punctual, but it is one more
 account.
 
+## Sending email
+
+`api/src/email/` has one small interface, `send({ to, subject, text })`, and
+the rest of the app knows nothing else about email. `createEmailSender` picks
+the implementation once, at startup:
+
+| Settings | Sender | Used for |
+| --- | --- | --- |
+| `BREVO_API_KEY` + `EMAIL_FROM` | Brevo's HTTPS API | production |
+| `EMAIL_FILE_DIR` | a text file per email | development, end-to-end tests |
+| neither | sends nothing, warns once at startup | a fresh clone, before the key exists |
+| (passed in by tests) | keeps emails in memory, can be told to fail | API tests |
+
+**Why Brevo.** We don't own a domain, and many providers only send from
+one. Brevo verifies a single address with a code and allows 300 emails a day
+for free. It is called with plain `fetch` over HTTPS, not SMTP, because
+Render's free servers block the SMTP ports (25, 465, 587). Changing provider
+means writing one more file with a `send` function.
+
+**Rules inside the module, so no caller can forget them:**
+
+- **Links come from `APP_URL`**, never from the request's `Host` header. An
+  attacker can ask for a password reset for someone else and send their own
+  host name; a link built from it would hand them the victim's token. If a
+  sender is configured without `APP_URL`, the server refuses to start.
+- **Plain text is the source, HTML is made from it**: everything is escaped,
+  and only links to our own site become clickable. Event titles are written by
+  strangers and must not become markup or a link in an email from us. Subjects
+  are reduced to one line, so a line break can't add a header.
+- **Reserved domains are skipped** (`example.com`, `.test` and so on, RFC
+  2606). The demo users live there, and bounced mail damages the sender's
+  reputation. Only the Brevo sender does this; the tests need such addresses.
+- **10-second timeout**, and errors that name only the status or kind of
+  failure. Brevo's answer and the original error can quote the key or the
+  address, so neither is passed on. The caller decides whether to retry.
+- **Files, not the console, in development**: emails contain links with
+  tokens, and tokens never go to the logs.
+
+**What a real product would do.** Own a domain and set up SPF, DKIM and DMARC:
+DNS records that let mailbox providers check that a message really comes from
+that domain. Without them, mail from a verified gmail.com address may land in
+spam or have its From address replaced by Brevo. It would also send from a
+subdomain (`mail.ourdomain.com`), so a bad sending day can't hurt the main
+domain, listen to the provider's bounce and complaint webhooks and stop
+writing to those addresses, and pay for more than 300 emails a day.
+
 ## Public demo without moderation
 
 v1 has no admin role, so nobody can remove an event. Spam on the public demo
@@ -550,6 +596,8 @@ is bounded instead:
   nginx setup of issue 022, not in production.
 - **UI checked by hand.** Only the front end's logic has automated tests.
 - **No monitoring or alerting** beyond JSON logs.
+- **Email without a domain** may land in spam, is limited to 300 a day, and
+  bounces aren't noticed (see "Sending email").
 
 ## What I'd change at 100x users
 
@@ -639,7 +687,7 @@ left open. Each is also marked "(changed during build: ...)" in
 | Seed | about 8 events, a demo login | Two organizers, 8 events 2 to 21 days ahead, one with 1 seat left; only the demo attendee can log in. Re-running replaces only the demo organizers' events. |
 | Nightly reset | truncate and reseed | Runs migrations first, truncate + seed in one transaction, shares the deploy's concurrency group; the list cache is not cleared. |
 | CI | typecheck, tests, deploy | Also an `image` job building the Dockerfile on every push. |
-| Environment | five variables | Plus optional `WEB_DIST_DIR` (set by the image) and `INSTANCE_ID` (issue 022); CI secret `NEON_DATABASE_URL`. |
+| Environment | five variables | Plus optional `WEB_DIST_DIR` (set by the image), `INSTANCE_ID` (issue 022) and, added after the build, the email settings (issue 024); CI secret `NEON_DATABASE_URL`. |
 | Health | `{ db, redis }` | Also `instance` (issue 022, added after the PRD): which server answered, for the load-balanced demo. |
 | Load balancing | "works with more than one server" (stated, not demonstrated) | Issue 022: a local nginx + two API instances setup (compose profile `lb`) and `npm run demo:lb`. Local only; production stays one Render instance. |
 | Process | concept core built hands-on | Issues 003 onward built on `build-all` by an agent at Aly's request, with `docs/build-log.md` as the explain-back substitute; the mock interview happens after the build. |

@@ -25,11 +25,11 @@ Tests use an in-memory fake sender passed to `createApp`.
 
 ## Acceptance criteria
 
-- [ ] Sender interface with Brevo, folder, disabled and in-memory fake implementations, tested (Brevo with a fake `fetch`: request shape, non-201, timeout, reserved domains, nothing secret in errors or logs)
-- [ ] Config validation tested; `.env.example` updated; dev emails folder git-ignored
-- [ ] Wired through `index.ts` / `createApp`, test helper and `e2e/server.mts` (folder sender)
-- [ ] `docs/todo-for-aly.md`: exact numbered steps: Brevo sign-up, verify the sender with the code, create the API key, turn off unknown-IP blocking (Settings → Security → Authorized IPs; Render's outgoing address isn't fixed), which variables to add **in Render** (not GitHub), how to check it works, what to expect (Brevo may replace a gmail/hotmail From address with one of its own, and mail may land in spam; only owning a domain fixes that)
-- [ ] `docs/design.md`: the choice, and what a real product would do
+- [x] Sender interface with Brevo, folder, disabled and in-memory fake implementations, tested (Brevo with a fake `fetch`: request shape, non-201, timeout, reserved domains, nothing secret in errors or logs)
+- [x] Config validation tested; `.env.example` updated; dev emails folder git-ignored
+- [x] Wired through `index.ts` / `createApp`, test helper and `e2e/server.mts` (folder sender)
+- [x] `docs/todo-for-aly.md`: exact numbered steps: Brevo sign-up, verify the sender with the code, create the API key, turn off unknown-IP blocking (Settings → Security → Authorized IPs; Render's outgoing address isn't fixed), which variables to add **in Render** (not GitHub), how to check it works, what to expect (Brevo may replace a gmail/hotmail From address with one of its own, and mail may land in spam; only owning a domain fixes that)
+- [x] `docs/design.md`: the choice, and what a real product would do
 
 ## Blocked by
 
@@ -38,3 +38,17 @@ None.
 ## User stories addressed
 
 None alone; enables 025, 026 and 028.
+
+## Notes
+
+- Code in `api/src/email/`: `sender.ts` (interface), `brevo.ts`, `html.ts`,
+  `folder.ts`, `create.ts` (picks one at startup). Fake: `api/src/testing/email.ts`,
+  reachable as `emails` from `useTestApp()`, reset before each test.
+- `createApp` takes `emailSender` and `appUrl`. No route uses them yet; 025 does.
+- Only links to our own site (`APP_URL`) become clickable in the HTML part.
+  "Links clickable" for every address would let an event title put a stranger's
+  link in our email.
+- `BREVO_API_KEY` together with `EMAIL_FILE_DIR` is refused at startup.
+- `e2e/emails.ts`: `latestEmailTo(address)` for 025, 026 and 028.
+- Never tested against the real Brevo: that needs Aly's account
+  (`docs/todo-for-aly.md`, 024, steps 7 to 9).
