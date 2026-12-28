@@ -120,7 +120,8 @@ api/                 Express API (npm workspace)
                      email confirmation, auth middleware
   src/events/        events service, routes and schemas
   src/bookings/      booking gate, idempotency keys, cancel, My bookings
-  src/email/         sending email: Brevo, files (development) or off
+  src/email/         sending email: Brevo, files (development) or off; the
+                     outbox and its worker (emails to attendees)
   src/*.ts           migrate, background work, rate-limit, list-cache, live (SSE), pagination,
                      config, logger, errors, health, seed
   src/testing/       test helpers (test app, throwaway databases, SSE client)
@@ -211,7 +212,8 @@ npm run test:e2e    # the main flows in a real browser (Playwright)
 The end-to-end tests (`e2e/`) need a browser once: `npx playwright install
 chromium`. They build the web app, start the real API on port 3200 and click
 through sign up, confirming the email address, log in, log out, a forgotten
-password, booking, cancelling, a full event and editing, each at desktop and phone size. They use their own database
+password, booking, cancelling, a full event, editing and the emails to
+attendees, each at desktop and phone size. They use their own database
 (`event_booking_e2e_test`, rebuilt on every run) and Redis database 2, and
 emails are written to `e2e/.emails/`, never sent.
 
@@ -360,7 +362,7 @@ and the demo attendee above. Event dates are relative to when it runs
   events, with everyone's bookings of them, are deleted and created again.
   Other users' events are left alone.
 - **`reset-demo`** truncates every data table (users, tokens, events,
-  bookings, idempotency keys) and seeds, in one transaction: if the seed
+  bookings, idempotency keys, waiting emails) and seeds, in one transaction: if the seed
   fails, nothing is lost. Locally this wipes your development data too.
 - Only the demo attendee can log in. The organizers and the seeded attendees
   have a random password that is never stored or printed, so visitors can't
@@ -414,7 +416,8 @@ Production environment variables (set in Render, never in git):
 (Upstash, `rediss://`), `JWT_SECRET`, `TRUST_PROXY_HOPS=1` (Render's proxy is
 the one hop in front of the app). For email: `BREVO_API_KEY`, `EMAIL_FROM`
 (the sender verified in Brevo) and `APP_URL` (the site's own address, used in
-links); without them the app runs with email off. See "Sending email" in
+links); without them the app runs with email off.
+`EMAIL_CHANGE_DELAY_SECONDS` is optional (default 60). See "Sending email" in
 [docs/design.md](docs/design.md#sending-email). Render sets `PORT` itself. The image sets
 `WEB_DIST_DIR`.
 
@@ -474,8 +477,8 @@ pagination (see [Lists and pagination](#lists-and-pagination)).
 | `GET /v1/events`       | Public. Query `limit` (1 to 50, default 20), `cursor`, `from`, `to`. `200 { data, nextCursor }`, events ordered by start time. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR` |
 | `GET /v1/events/:id`   | Public. `200` event. `404 EVENT_NOT_FOUND`; `400 VALIDATION_FAILED` if the id isn't a positive whole number in range |
 | `GET /v1/events/:id/stream` | Public. Live seat count as Server-Sent Events (see "Live seat count" below). `200 text/event-stream` that stays open. `404 EVENT_NOT_FOUND` and `400 VALIDATION_FAILED` as normal JSON errors, before the stream starts |
-| `POST /v1/events/:id/cancel` | Needs a token; organizer only. `200` the cancelled event (`status: "cancelled"`, `cancelledAt` set, `version` + 1). Idempotent: cancelling again is `200` with the same event and no new version. Bookings are untouched. `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event), `404 EVENT_NOT_FOUND`, `409 EVENT_STARTED` |
-| `PATCH /v1/events/:id` | Needs a token; organizer only. Body: any of `title`, `description`, `location`, `startsAt`, `totalSeats` (same limits as create; at least one; any other field is `400`). Only the fields sent change. `200` the updated event; `version` + 1 on every edit; `detailsChangedAt` is set only when `startsAt` or `location` really changes. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `404 EVENT_NOT_FOUND`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 SEATS_BELOW_BOOKED` (`totalSeats` lower than the seats already booked). Last write wins |
+| `POST /v1/events/:id/cancel` | Needs a token; organizer only. `200` the cancelled event (`status: "cancelled"`, `cancelledAt` set, `version` + 1). Idempotent: cancelling again is `200` with the same event and no new version. Bookings are untouched; attendees are emailed. `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event), `404 EVENT_NOT_FOUND`, `409 EVENT_STARTED` |
+| `PATCH /v1/events/:id` | Needs a token; organizer only. Body: any of `title`, `description`, `location`, `startsAt`, `totalSeats` (same limits as create; at least one; any other field is `400`). Only the fields sent change. `200` the updated event; `version` + 1 on every edit; `detailsChangedAt` is set, and attendees are emailed, only when `startsAt` or `location` really changes. `400 VALIDATION_FAILED`, `401 UNAUTHENTICATED`, `403 FORBIDDEN`, `404 EVENT_NOT_FOUND`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 SEATS_BELOW_BOOKED` (`totalSeats` lower than the seats already booked). Last write wins |
 | `GET /v1/events/:id/attendees` | Needs a token; organizer only. Who has booked: active bookings only (cancelled ones are left out), oldest booking first (ties by booking id). Works on cancelled and past events too. Query `limit` (1 to 50, default 20), `cursor` (only valid for the same event's list). Each item: `{ bookingId, displayName, email, bookedAt }`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED`, `403 FORBIDDEN` (not your event: the event is public, so this reveals nothing), `404 EVENT_NOT_FOUND`. Emails appear only here; the public event endpoints never include attendees |
 | `GET /v1/me/events`    | Needs a token. Your events, cancelled and past ones included, newest start first (ties by id). Query `limit` (1 to 50, default 20), `cursor`. `200 { data, nextCursor }`. `400 VALIDATION_FAILED`, `400 INVALID_CURSOR`, `401 UNAUTHENTICATED` |
 | `POST /v1/events/:id/bookings` | Needs a token and an `Idempotency-Key` header (see "Safe retries" below). Books one seat for you (no body; organizers may book their own events). `201` booking + `Location: /v1/bookings/:id`; a repeat of the same key returns the stored `201` and books nothing. `400 IDEMPOTENCY_KEY_REQUIRED` (header missing or empty), `400 VALIDATION_FAILED` (bad id, key over 255 characters or not visible ASCII, or a body with fields), `401 UNAUTHENTICATED`, `422 IDEMPOTENCY_KEY_REUSED` (same key, different request), `404 EVENT_NOT_FOUND`, `409 EVENT_FULL`, `409 EVENT_CANCELLED`, `409 EVENT_STARTED`, `409 ALREADY_BOOKED` (you already hold an active booking for it) |
@@ -678,6 +681,26 @@ from midnight to midnight, and past events never show.
 - A password reset by email confirms the address as well.
 - Accounts from before this feature and the seeded demo users count as
   confirmed.
+
+### Emails when an event changes (transactional outbox)
+
+- When an event is cancelled, or its time or place really changes, everyone
+  with an active booking gets an email of their own. Not the organizer, and not
+  people who haven't confirmed their address.
+- The API doesn't send them. It writes one row per attendee to `email_outbox`,
+  in the same transaction as the change, so the change and its emails happen
+  together or not at all. After the commit it wakes a worker in the same
+  process (`api/src/email/outbox.ts`), which sends them one by one.
+- A "time or place changed" email waits a minute (`EMAIL_CHANGE_DELAY_SECONDS`),
+  so several quick edits become one. A cancellation goes at once, and replaces
+  a "changed" email that is still waiting.
+- The text is written when it is sent, from the event as it is then. Times are
+  in UTC, because we don't store people's timezones.
+- A failed email is tried again after 1 minute, 10 minutes, 1 hour, 6 hours and
+  24 hours, then marked failed (`failed_at`) and logged with ids only.
+- A server that stops in between loses nothing: the next one sends what is
+  waiting. In rare cases an email is sent twice, never zero times because of a
+  crash. Why: [docs/design.md](docs/design.md#telling-attendees-about-changes).
 
 ### Live seat count (Server-Sent Events)
 

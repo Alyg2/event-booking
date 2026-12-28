@@ -26,11 +26,11 @@ Everyone with an active booking gets an email when the event is cancelled, or wh
 
 ## Acceptance criteria
 
-- [ ] Migration; the nightly reset clears the outbox too
-- [ ] API tests for each rule, including rollback leaves no rows, two workers send once, retry then give up, lease expiry, restart picks up waiting rows, clean shutdown
-- [ ] The existing cancel and edit guarantees (one conditional `UPDATE`, live update after commit, cache invalidation) still hold and are still tested
-- [ ] Playwright: book, organizer moves the event, attendee's email arrives; organizer cancels, email arrives (make the one-minute wait configurable)
-- [ ] README, PRD and design doc updated
+- [x] Migration; the nightly reset clears the outbox too
+- [x] API tests for each rule, including rollback leaves no rows, two workers send once, retry then give up, lease expiry, restart picks up waiting rows, clean shutdown
+- [x] The existing cancel and edit guarantees (one conditional `UPDATE`, live update after commit, cache invalidation) still hold and are still tested
+- [x] Playwright: book, organizer moves the event, attendee's email arrives; organizer cancels, email arrives (make the one-minute wait configurable)
+- [x] README, PRD and design doc updated
 
 ## Blocked by
 
@@ -39,3 +39,23 @@ Everyone with an active booking gets an email when the event is cancelled, or wh
 ## User stories addressed
 
 New: "As an attendee, I want an email when an event I booked is cancelled or moves, so that I don't turn up at the wrong time or place."
+
+## Notes
+
+- For 029: `queueEventEmails(client, { eventId, kind: "event_cancelled" })`
+  (`api/src/email/outbox.ts`) runs inside the caller's transaction, after the
+  `UPDATE` of the event. Call `wakeEmailOutbox()` after the commit. Waiting
+  emails to a person: `DELETE FROM email_outbox WHERE user_id = $1`.
+- Lock order for 029: inserting outbox rows (like inserting bookings) takes a
+  weak lock on each attendee's user row, after the event's lock. So lock the
+  events first and the deleted user's row last.
+- A lease is a later `due_at`; there is no separate column. A newer change
+  deletes the waiting rows and inserts new ones, so a worker finishing an old
+  row can't remove a newer message.
+- "Really changed" comes from `RETURNING details_changed_at = now()`: `now()` is
+  the same for the whole transaction.
+- Tests: `useTestApp().sendDueEmails()` sends what is due; make rows due with
+  `UPDATE email_outbox SET due_at = now()`. `runEmailOutbox: true` runs the real
+  worker. In the end-to-end tests the one-minute wait is one second.
+- Added beyond the decisions: the banner for unconfirmed addresses says that we
+  can't email them about changes.

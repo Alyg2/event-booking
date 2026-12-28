@@ -731,3 +731,26 @@ Decisions to confirm:
   screen readers where they are.
 - Search isn't rate-limited. If the live site ever gets hammered, that is the
   first thing to add.
+
+## 028 Emails to attendees
+
+Nothing to set up beyond 024.
+
+1. **On your computer**: `npm run migrate -w api` (new table `email_outbox`).
+   Then book an event with a second, confirmed account, move the event, wait a
+   minute and open the newest file in `api/.emails/`.
+2. **On the live site**, after the deploy: the same with a real inbox of yours
+   as the attendee. The demo account never gets email.
+
+Decisions to confirm:
+
+- **An attendee who hasn't confirmed their address gets no email** when an event
+  changes. The banner now says so. Writing to an unconfirmed address could reach
+  a stranger who never signed up.
+- A failed email is tried again for about 31 hours, because Brevo's 300 a day
+  may be used up. Above roughly 600 attendees some people would never get
+  theirs. Brevo's documentation didn't tell me what its API answers above the
+  limit; I assume a refusal, and any refusal is tried again.
+- Sent rows are deleted, so there's no history of who was emailed; Brevo's own
+  log has it.
+- An organizer who edits again within the minute starts that minute anew.

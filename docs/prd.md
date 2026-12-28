@@ -116,6 +116,7 @@ minimal React front end of five screens.
 54. **(added after the build: issue 023)** As a visitor, I want the site to open quickly even if nobody has used it for a while.
 55. **(added after the build: issue 025)** As a user who forgot my password, I want a reset link by email, so that I can get back in.
 56. **(added after the build: issue 026)** As a visitor, I want events to come from people with a confirmed address, so that the list isn't full of spam.
+57. **(added after the build: issue 028)** As an attendee, I want an email when an event I booked is cancelled or moves, so that I don't turn up at the wrong time or place.
 57. **(added after the build: issue 027)** As a visitor, I want to search events by text, so that I can find something I'm interested in.
 
 ## Implementation Decisions
@@ -140,6 +141,7 @@ minimal React front end of five screens.
 9. **HTTP plumbing.** Config loader that validates every environment variable with zod at startup and exits with a clear message naming any missing or invalid variable (fail fast; never prints secret values). Error mapper (domain and Postgres errors to status + code), zod validation middleware for body, query and params, authentication middleware, a JSON-lines logger that redacts `password`, `token` and `authorization`, `/v1/health`. **(changed during build: validation is a `parse(schema, input)` helper called in each handler, because Express 5's `req.query` is read-only; the logger also redacts any key containing `secret`.)**
 10. **Web logic.** Path matcher and `pushState` navigation (no router library); API client with in-memory access token and single-flight refresh; live-seat hook that opens the stream, fetches the event, and ignores any message older than the version it holds. **(changed during build: a plain `watchEvent` function rather than a React hook, so it is unit-tested with a fake EventSource and fetch; the event page calls it from an effect.)**
 11. **Email. (added after the build: issue 024)** Interface: `send({ to, subject, text })`. Sends through Brevo's HTTPS API, writes files in development, or does nothing when not configured; tests pass a fake. Owns the HTML version, escaping, reserved domains and the timeout.
+12. **Email outbox. (added after the build: issue 028)** Interface: `queueEventEmails(client, { eventId, kind, delaySeconds })`, called inside the transaction that changes the event, and a worker with `wake()` and `stop()`. Owns who is told, claiming, retries and giving up.
 
 ### Schema
 
@@ -154,6 +156,7 @@ minimal React front end of five screens.
 - `idempotency_keys`: user_id, key, request_hash, response_status, response_body, created_at; primary key `(user_id, key)`.
 - `refresh_tokens`: id, user_id, family_id, token_hash (unique), expires_at, revoked_at, revoked_reason (`rotated` | `logout` | `reuse_detected`; **added after the build: `password_reset`**), created_at.
 - `email_tokens` **(added after the build: issue 025)**: user_id, purpose (`password_reset` | `email_verification`), token_hash (unique), expires_at, used_at, created_at; primary key `(user_id, purpose)`, so a new token replaces the old one.
+- `email_outbox` **(added after the build: issue 028)**: id (uuid), event_id, user_id, kind (`event_changed` | `event_cancelled`), attempts, due_at, failed_at, created_at; at most one waiting row per event and person (partial unique index). Sent rows are deleted.
 - `seats_booked` is a deliberate denormalized counter: it is changed only inside the booking and cancel-booking transactions, and tests assert it always equals the number of active bookings.
 
 ### Booking correctness
@@ -168,6 +171,7 @@ minimal React front end of five screens.
 - Soft delete only. Cancel is final, idempotent (repeat returns 200 with the same state), owner-only, and never touches bookings.
 - Edit (owner only): allowed fields are title, description, location, starts_at, total_seats. Lowering total_seats below seats_booked fails the `CHECK`; Postgres error 23514 maps to 409 `SEATS_BELOW_BOOKED`. Changing starts_at or location bumps `details_changed_at`; any edit bumps `version`. Editing a cancelled event or one that has started is 409. **(changed during build: unknown fields in the edit body are 400 `VALIDATION_FAILED`; an edit that changes nothing still bumps `version`. Cancel's checks, when nothing was updated: 404 unknown, 403 not the owner, 200 already cancelled, 409 started.)**
 - Create, edit and cancel invalidate the list cache and publish a live update after commit. Bookings don't invalidate the cache; list `seatsLeft` may be up to 30 s stale. **(changed during build: the invalidation is awaited before the response, so the organizer's next list request shows the change.)**
+- **(added after the build: issue 028)** Cancelling an event, or really changing its time or place, emails everyone with an active booking except the organizer. The emails are queued in the same transaction (outbox) and sent by a worker in the API process, at least once. "Changed" emails wait a minute, so quick edits become one; a cancellation goes at once and replaces them. Booking and confirmed address are checked again when sending. Retries after 1 min, 10 min, 1 h, 6 h and 24 h, then marked failed.
 
 ### Auth and authorization
 
@@ -242,7 +246,7 @@ minimal React front end of five screens.
 - **(added after the build: issue 023)** A GitHub Action calls `GET /v1/health/live` every 10 minutes so Render's free server doesn't sleep. The endpoint touches neither Postgres nor Redis, so Neon can still sleep. The address is the repository variable `APP_URL`.
 - Seed script (idempotent): about 8 realistic upcoming events from two demo organizers, some bookings, one event with 1 seat left, and a demo attendee login. **(changed during build: 8 events dated 2 to 21 days after the run; only the demo attendee `demo@example.com` / `demo-password` can log in, since organizers and seeded attendees get a random, never-stored password; re-running replaces only the demo organizers' events and their bookings.)**
 - **(changed during build:)** CI also builds the Docker image on every push (`image` job), so a broken Dockerfile shows before `main`.
-- Environment variables (all in `.env.example`): `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `TRUST_PROXY_HOPS`, `PORT` **(changed during build: plus optional `WEB_DIST_DIR`, set by the Docker image)** **(added after the build: plus optional `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FILE_DIR` and `APP_URL` for email, issue 024)**. CI-only secrets: Render deploy hook URL, Render API key and service id **(changed during build: plus `NEON_DATABASE_URL` for migrations and the nightly reset)**.
+- Environment variables (all in `.env.example`): `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `TRUST_PROXY_HOPS`, `PORT` **(changed during build: plus optional `WEB_DIST_DIR`, set by the Docker image)** **(added after the build: plus optional `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FILE_DIR` and `APP_URL` for email, issue 024, and `EMAIL_CHANGE_DELAY_SECONDS`, issue 028)**. CI-only secrets: Render deploy hook URL, Render API key and service id **(changed during build: plus `NEON_DATABASE_URL` for migrations and the nightly reset)**.
 
 ## Testing Decisions
 
@@ -269,11 +273,11 @@ minimal React front end of five screens.
 
 ## Out of Scope
 
-- Paid tickets (Stripe), waitlists, email notifications, Google login, image uploads, mobile app.
+- Paid tickets (Stripe), waitlists, Google login, image uploads, mobile app.
 - Admin role and moderation (designed; listed as a next step in the design doc).
 - **(The date-range filter's screen was here; added after the build: issue 027.)**
 - Optimistic locking for concurrent edits (last write wins).
-- **(Password reset and email verification were here; added after the build: issues 025 and 026.)**
+- **(Password reset and email verification were here; added after the build: issues 025 and 026. So were email notifications: issue 028 emails attendees about a cancelled or moved event, nothing else.)**
 - Restoring a cancelled event.
 - Monitoring and alerting beyond logs.
 - Custom domain.

@@ -213,6 +213,8 @@ name, never email; no attendees) can't be forgotten in one endpoint.
   100x).
 - Create, edit and cancel invalidate the list cache and publish a live
   update, both after commit.
+- Cancel and edit also queue the emails to attendees, in the same transaction:
+  see "Telling attendees about changes".
 - **Text search** (`?q=`): see "Searching events" below.
 - Trade-off: malformed ids (`abc`, `0`, too big for the column) are `400
   VALIDATION_FAILED`, like every other schema failure; only a valid unknown
@@ -573,7 +575,8 @@ tokens) and `background.ts` (work after the response).
 - **The price of answering first**: if sending fails, the user isn't told. It
   is logged, and they can ask again. The work lives in memory: a normal
   shutdown waits for it, a crash loses it. Fine for something the user can
-  repeat; a message that must arrive would go in an outbox table.
+  repeat; a message that must arrive goes in an outbox table (see "Telling
+  attendees about changes").
 - **The token is after the `#`**, the one part of a URL that browsers don't
   send to servers, so it stays out of access logs and `Referer` headers. The
   page then removes it from the address bar.
@@ -639,6 +642,81 @@ Details:
 - **In the browser**, the banner goes away without a reload: the page asks for
   `/v1/me` again after confirming, and a tab you come back to does the same,
   because mail programs open links in a new one.
+
+## Telling attendees about changes
+
+`api/src/email/outbox.ts` (queueing and the worker), `event-emails.ts` (the
+text), table `email_outbox`.
+
+**The problem: two systems, no shared transaction.** Cancelling is a commit in
+Postgres; the email is a call to Brevo. Send after the commit, and a restart in
+between loses the emails (Render may restart a free server at any time). Send
+before it, and the commit may still fail: people hear about a change that never
+happened.
+
+**The answer: a transactional outbox.** The transaction that changes the event
+also inserts one row per attendee: "this still has to be sent". Both commit or
+neither does. A worker in the same process reads the rows and sends them.
+
+- **The list of attendees is exact.** The `UPDATE` holds the event's row lock,
+  and booking or cancelling a booking needs that lock first. So nobody joins or
+  leaves between the change and the `INSERT ... SELECT`, which is one statement
+  even for 10,000 attendees.
+- **What counts as a change** is the rule of `details_changed_at`: a different
+  time or place. The `UPDATE` itself reports it (`RETURNING`), so there is no
+  separate read that could be out of date.
+- **Rows hold ids and a kind, no address and no text.** The email is written
+  when it is sent, from the event as it is then, and the worker checks again
+  that the person still has a booking and a confirmed address.
+- **A newer change replaces the waiting rows** of that event with new ones. So
+  five quick edits are one email, sent a minute after the last, and a
+  cancellation replaces a "changed" email. New rows, not updated ones: if the
+  worker is sending the old row at that moment, it deletes that row when it's
+  done, not the newer message.
+- **Claiming: `FOR UPDATE SKIP LOCKED` plus a lease.** Two instances never take
+  the same row. Taking it moves its `due_at` a minute ahead and commits at
+  once, so no transaction or connection is held during the call to Brevo. If
+  the worker dies, the lease runs out and the row is due again.
+- **At-least-once.** A crash after Brevo accepted the email but before the row
+  was deleted sends it again. Exactly-once isn't possible across two systems,
+  and a rare duplicate beats a missing "it's cancelled".
+- **No polling.** The worker runs at startup, after a commit that queued
+  emails, and on one timer for the earliest waiting row. Nothing waiting: no
+  timer, no query. Polling an empty table would keep Neon awake all month (see
+  "Keeping the free tier awake").
+- **After a database error** it logs, pauses a minute and tries again.
+- **Shutdown**: it takes no new row, lets the email on its way finish, and then
+  the pool closes. The rest waits in the table for the next server.
+- **Email off** (no settings): the "off" sender accepts every email and does
+  nothing, so rows are removed as if sent. Turning email on later doesn't send
+  old news.
+- **The title and place are a stranger's words** in an email from us. Each is
+  cut to one line behind a label of ours, only links to our own site are
+  clickable in the HTML, the subject starts with our words, and the email says
+  that the organizer wrote them. A mail app may still turn a web address inside
+  a title into a link by itself.
+- **Password and confirmation emails don't use the outbox.** They contain a
+  token, and storing it would undo keeping only its hash. If one is lost, the
+  user asks for another.
+
+**Above 300 emails a day.** Brevo's free plan stops there, and the password and
+confirmation emails share the same 300. We treat any refusal as a failure and
+try again after 1 minute, 10 minutes, 1 hour, 6 hours and 24 hours: 31 hours in
+total, so that at least one attempt falls after the daily limit resets. For one
+big event that means very roughly 600 people reached; the rest are marked
+failed and logged, and still see the change on My bookings. On the day of a big
+cancellation, a new user's confirmation email can fail too. On the public demo
+the nightly reset ends it sooner: at 03:00 UTC it removes the events and the
+waiting emails with them. A real product would pay for more, and keep a separate
+allowance for password resets.
+
+**Alternatives.** *The in-memory background work of the password reset*: simple,
+but a crash loses it. *A message queue (SQS, RabbitMQ)*: one more service, and
+it doesn't remove the problem, since writing to Postgres and to the queue is
+again two systems; you would still need the outbox to feed it. *`LISTEN/NOTIFY`*
+would let a second instance hear about new rows at once, but holds a connection
+open. Today another instance looks only when it starts or queues something
+itself, which is fine with one instance.
 
 ## Searching events
 
@@ -757,6 +835,12 @@ is bounded instead:
   account and older ones still can.
 - **Email without a domain** may land in spam, is limited to 300 a day, and
   bounces aren't noticed (see "Sending email").
+- **A big event can use up the day's emails**, also those for password resets
+  (see "Telling attendees about changes").
+- **Attendees who haven't confirmed their address get no email** about a
+  change; the banner tells them so.
+- **Moving an event and moving it back** still sends one email, with the
+  details it had all along.
 
 ## What I'd change at 100x users
 
@@ -803,10 +887,9 @@ not something to build in advance.
 - **Background jobs**: a periodic `DELETE` of idempotency keys and refresh
   tokens older than their lifetime (with an index on `created_at`), instead
   of relying on the nightly reset.
-- **Email notifications** when an event you booked is cancelled or moved,
-  sent from an outbox table written in the same transaction as the change
-  (so an email is never sent for a change that rolled back, nor lost for one
-  that committed).
+- **Email in its own worker process**, reading the same outbox, with several
+  sends at once up to the provider's rate limit. Failed rows would raise an
+  alert instead of only a log line.
 - **Admin moderation**: the designed `removed` status and an admin role.
 - **Tests**: per-worker test databases (one `event_booking_test_N` per Vitest
   worker, built by the same runner) so test files run in parallel; and a
