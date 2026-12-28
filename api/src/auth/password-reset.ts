@@ -72,8 +72,12 @@ export function createPasswordReset({ db, emailSender, appUrl, bcryptCost }: Pas
         // This also locks the user's row, which logins and refreshes in
         // progress hold too (service.ts): they finish first, and their new
         // tokens are seen by the UPDATE below.
+        // Whoever has this token can read the mailbox, which is all a
+        // confirmation link proves (email-verification.ts): the address is
+        // confirmed too, if it wasn't yet.
         const { rows } = await client.query<{ email: string }>(
-          "UPDATE users SET password_hash = $2 WHERE id = $1 RETURNING email",
+          `UPDATE users SET password_hash = $2, email_verified_at = COALESCE(email_verified_at, now())
+           WHERE id = $1 RETURNING email`,
           [userId, passwordHash],
         );
         const user = rows[0];

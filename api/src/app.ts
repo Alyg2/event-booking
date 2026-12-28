@@ -3,6 +3,7 @@ import express from "express";
 import helmet from "helmet";
 import type { Redis } from "ioredis";
 import type pg from "pg";
+import { createEmailVerification } from "./auth/email-verification.js";
 import { authRouter } from "./auth/routes.js";
 import { createPasswordReset } from "./auth/password-reset.js";
 import { createAuthService } from "./auth/service.js";
@@ -77,6 +78,7 @@ export function createApp({
 
   const auth = createAuthService({ db, jwtSecret, bcryptCost, now });
   const passwordReset = createPasswordReset({ db, emailSender, appUrl, bcryptCost });
+  const emailVerification = createEmailVerification({ db, emailSender, appUrl });
   // Both services announce committed changes through live.publish.
   // The public event list is cached in Redis (cache-aside, 30 s TTL). It
   // shares the app's Redis client, so during an outage it fails fast and
@@ -90,7 +92,7 @@ export function createApp({
   v1.use(healthRouter({ logger, db, redis, instanceId }));
   // Rate limits share the app's clock, so tests can move to the next window.
   const limits = { redis, logger, now };
-  v1.use(authRouter({ auth, passwordReset, background, limits }));
+  v1.use(authRouter({ auth, passwordReset, emailVerification, background, limits }));
   v1.use(eventsRouter({ events, auth, now, limits, live }));
   v1.use(bookingsRouter({ bookings, auth, limits }));
   // Anything under /v1 that no route matched is a JSON 404, never an HTML page.

@@ -43,6 +43,8 @@ export const forgotPasswordSchema = z.object({ email: emailAddress });
 
 export const resetPasswordSchema = z.object({ token: z.string().min(1, "Required"), password: newPassword });
 
+export const verifyEmailSchema = z.object({ token: z.string().min(1, "Required") });
+
 export type SignupInput = z.infer<typeof signupSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
